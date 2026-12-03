@@ -151,11 +151,11 @@ pub struct QueryMultivectorConfig {
     pub count: usize,
 }
 
-/// The first stage of a two-stage query: a random dense query on its own named vector.
+/// One candidate stage of a staged query: a random dense, sparse or text (BM25) query.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrefetchConfig {
-    /// Named vector this stage searches.
+    /// Named vector this stage searches, or for `kind: text` the payload field.
     pub using: String,
     /// Dense only: its dimension.
     #[serde(default)]
@@ -170,15 +170,25 @@ pub struct PrefetchConfig {
     /// Sparse only: how its query vectors are generated.
     #[serde(default)]
     pub source: Option<SparseSource>,
+    /// Text only: how its query strings are generated. Random only; defaults to two words.
+    #[serde(default)]
+    pub text: Option<TextQuerySource>,
+    /// Text only: BM25 term-frequency saturation (`k1`). Server default: 1.2.
+    #[serde(default)]
+    pub k: Option<f32>,
+    /// Text only: BM25 document-length normalization, from 0 to 1. Server default: 0.75.
+    #[serde(default)]
+    pub b: Option<f32>,
 }
 
-/// Which kind of vector a prefetch stage searches.
+/// What a prefetch stage searches: a vector, or BM25 over a text index.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum PrefetchKind {
     #[default]
     Dense,
     Sparse,
+    Text,
 }
 
 /// How several prefetches are combined into one ranking.
@@ -328,6 +338,11 @@ impl SearchRequestConfig {
                 if stage.limit == 0 {
                     bail!("{at}: `limit` must be > 0");
                 }
+                if stage.kind != PrefetchKind::Text
+                    && (stage.text.is_some() || stage.k.is_some() || stage.b.is_some())
+                {
+                    bail!("{at}: `text`, `k` and `b` describe a text query; add `kind: text`");
+                }
                 match stage.kind {
                     PrefetchKind::Dense => {
                         // A misplaced `source` is the likelier mistake, so say that first.
@@ -351,6 +366,23 @@ impl SearchRequestConfig {
                         if sparse.length == 0 || sparse.length > sparse.vocab_size {
                             bail!("{at}: sparse `length` must be > 0 and <= `vocab_size`");
                         }
+                    }
+                    PrefetchKind::Text => {
+                        if stage.source.is_some() {
+                            bail!("{at}: a text stage takes `text`, not a sparse `source`");
+                        }
+                        match &stage.text {
+                            None => {}
+                            Some(source @ TextQuerySource::Random { .. }) => {
+                                validate_random_text(&at, source)?
+                            }
+                            Some(TextQuerySource::File { .. }) => {
+                                bail!(
+                                    "{at}: text prefetch queries must be generated: `type: random`"
+                                )
+                            }
+                        }
+                        validate_bm25(&at, stage.k, stage.b)?;
                     }
                 }
             }
@@ -430,35 +462,13 @@ impl SearchRequestConfig {
                         "requests[{index}]: text `using` names the payload field and must not be empty"
                     );
                 }
-                if let Some(k) = k
-                    && !(k.is_finite() && *k >= 0.0)
-                {
-                    bail!("requests[{index}]: text `k` must be >= 0, got {k}");
-                }
-                if let Some(b) = b
-                    && !(0.0..=1.0).contains(b)
-                {
-                    bail!("requests[{index}]: text `b` must be within [0, 1], got {b}");
-                }
+                let at = format!("requests[{index}]");
+                validate_bm25(&at, *k, *b)?;
                 match source {
-                    TextQuerySource::Random {
-                        vocab_size,
-                        min_length,
-                        max_length,
-                        ..
-                    } => {
-                        if *vocab_size == 0 {
-                            bail!("requests[{index}]: text `vocab_size` must be > 0");
-                        }
-                        if *min_length == 0 || max_length < min_length {
-                            bail!(
-                                "requests[{index}]: text `min_length` must be > 0 and <= \
-                                 `max_length`"
-                            );
-                        }
+                    TextQuerySource::Random { .. } => validate_random_text(&at, source)?,
+                    TextQuerySource::File { path, .. } => {
+                        validate_file_source_path(path).with_context(|| at.clone())?
                     }
-                    TextQuerySource::File { path, .. } => validate_file_source_path(path)
-                        .with_context(|| format!("requests[{index}]"))?,
                 }
             }
             SearchRequestConfig::Sparse { using, source, .. } => {
@@ -487,6 +497,39 @@ impl SearchRequestConfig {
         }
         Ok(())
     }
+}
+
+/// BM25 `k` and `b`, shared by text requests and text prefetch stages.
+fn validate_bm25(at: &str, k: Option<f32>, b: Option<f32>) -> Result<()> {
+    if let Some(k) = k
+        && !(k.is_finite() && k >= 0.0)
+    {
+        bail!("{at}: text `k` must be >= 0, got {k}");
+    }
+    if let Some(b) = b
+        && !(0.0..=1.0).contains(&b)
+    {
+        bail!("{at}: text `b` must be within [0, 1], got {b}");
+    }
+    Ok(())
+}
+
+fn validate_random_text(at: &str, source: &TextQuerySource) -> Result<()> {
+    if let TextQuerySource::Random {
+        vocab_size,
+        min_length,
+        max_length,
+        ..
+    } = source
+    {
+        if *vocab_size == 0 {
+            bail!("{at}: text `vocab_size` must be > 0");
+        }
+        if *min_length == 0 || max_length < min_length {
+            bail!("{at}: text `min_length` must be > 0 and <= `max_length`");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -601,6 +644,64 @@ requests:
             }
             other => panic!("unexpected request {other:?}"),
         }
+    }
+
+    const TEXT_FUSION_YAML: &str = "collection:\n  name: x\nrequests:\n  - kind: dense\n    size: 128\n    fusion: dbsf\n    prefetch:\n      - using: dense\n        size: 128\n        limit: 100\n      - using: body\n        kind: text\n        limit: 100\n        k: 1.5\n        b: 0.5\n        text: { type: random, vocab_size: 1000, min_length: 1, max_length: 3, distribution: zipf }\n";
+
+    #[test]
+    fn parses_text_prefetch_stage() {
+        let cfg = parse(TEXT_FUSION_YAML, "test").unwrap();
+        let SearchRequestConfig::Dense {
+            prefetch, fusion, ..
+        } = &cfg.requests[0]
+        else {
+            panic!("expected a dense request");
+        };
+        assert_eq!(*fusion, Some(FusionKind::Dbsf));
+        let stage = &prefetch[1];
+        assert_eq!(
+            (stage.kind, stage.using.as_str()),
+            (PrefetchKind::Text, "body")
+        );
+        assert_eq!((stage.k, stage.b), (Some(1.5), Some(0.5)));
+        assert!(matches!(
+            stage.text,
+            Some(TextQuerySource::Random {
+                vocab_size: 1000,
+                min_length: 1,
+                max_length: 3,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn rejects_bad_text_prefetch_stage() {
+        let bad = |from: &str, to: &str| {
+            let yaml = TEXT_FUSION_YAML.replace(from, to);
+            format!("{:#}", parse(&yaml, "test").unwrap_err())
+        };
+        let random = "text: { type: random, vocab_size: 1000, min_length: 1, max_length: 3, distribution: zipf }";
+        assert!(
+            bad(random, "text: { type: file, path: q.txt }").contains("must be generated"),
+            "a file source has no per-stage reader"
+        );
+        assert!(
+            bad(
+                random,
+                "text: { type: random, min_length: 3, max_length: 2 }"
+            )
+            .contains("min_length")
+        );
+        assert!(bad("k: 1.5", "k: -1.0").contains("`k` must be >= 0"));
+        assert!(bad("b: 0.5", "b: 2.0").contains("within [0, 1]"));
+        assert!(bad("kind: text", "kind: dense").contains("add `kind: text`"));
+        assert!(
+            bad(random, "source: { vocab_size: 10, length: 2 }").contains("not a sparse `source`")
+        );
+        // Without `text` the stage draws two random words, like a text request.
+        let no_text = TEXT_FUSION_YAML.replace(&format!("        {random}\n"), "");
+        parse(&no_text, "test").unwrap();
     }
 
     #[test]

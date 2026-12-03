@@ -64,6 +64,7 @@ pub struct GeneratedPrefetch {
 pub enum PrefetchQuery {
     Dense(Vec<f32>),
     Sparse(Vec<f32>, SparseIndices),
+    Text(GeneratedText),
 }
 
 /// How a query's prefetches are combined, when it fuses them instead of rescoring.
@@ -177,6 +178,8 @@ struct RequestState {
     text_queries: Option<Vec<String>>,
     /// Text requests with a zipf-distributed random source.
     text_zipf: Option<rand_distr::Zipf<f64>>,
+    /// Parallel to the request's prefetches; `Some` only for zipf-distributed text stages.
+    prefetch_text_zipf: Vec<Option<rand_distr::Zipf<f64>>>,
     filters: FilterGenerator,
     /// Sparse requests only: conditions defining the IDF corpus.
     idf_corpus: FilterGenerator,
@@ -368,6 +371,35 @@ pub struct ConfigSearchGenerator {
     per_request: Vec<RequestState>,
 }
 
+/// Random BM25 query words, drawn as `word_<id>` like generated text payloads.
+fn random_text_query(
+    rng: &mut impl Rng,
+    source: &TextQuerySource,
+    zipf: Option<&rand_distr::Zipf<f64>>,
+) -> String {
+    let TextQuerySource::Random {
+        vocab_size,
+        min_length,
+        max_length,
+        ..
+    } = source
+    else {
+        unreachable!("validation allows only random text here");
+    };
+    let len = if max_length > min_length {
+        rng.random_range(*min_length..=*max_length)
+    } else {
+        *min_length
+    };
+    match zipf {
+        Some(zipf) => random_text(rng, len, zipf),
+        None => (0..len)
+            .map(|_| format!("word_{}", rng.random_range(0..*vocab_size)))
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
+
 impl ConfigSearchGenerator {
     pub fn new(config: &SearchConfig) -> anyhow::Result<Self> {
         Self::new_with_datasets_dir(config, &default_datasets_dir())
@@ -461,12 +493,25 @@ impl ConfigSearchGenerator {
                 }
             };
 
+            let prefetch_text_zipf = req
+                .prefetches()
+                .iter()
+                .map(|p| match &p.text {
+                    Some(TextQuerySource::Random {
+                        vocab_size,
+                        distribution: DistributionKind::Zipf,
+                        ..
+                    }) if p.kind == PrefetchKind::Text => Some(create_zipf(*vocab_size)),
+                    _ => None,
+                })
+                .collect();
             per_request.push(RequestState {
                 dense_reader,
                 query_dataset,
                 sparse_zipf,
                 text_queries,
                 text_zipf,
+                prefetch_text_zipf,
                 filters: FilterGenerator::new(filters, &mut rng),
                 idf_corpus: FilterGenerator::new(idf_corpus, &mut rng),
             });
@@ -692,7 +737,8 @@ impl ConfigSearchGenerator {
                 let mut dataset_prefetch = dataset_prefetch;
                 let prefetch = prefetch
                     .iter()
-                    .map(|p| GeneratedPrefetch {
+                    .zip(&state.prefetch_text_zipf)
+                    .map(|(p, zipf)| GeneratedPrefetch {
                         query: match p.kind {
                             PrefetchKind::Dense => {
                                 PrefetchQuery::Dense(dataset_prefetch.take().unwrap_or_else(|| {
@@ -708,6 +754,16 @@ impl ConfigSearchGenerator {
                                 let (values, indices) = Self::gen_sparse_vector(rng, source, None);
                                 PrefetchQuery::Sparse(values, indices)
                             }
+                            PrefetchKind::Text => PrefetchQuery::Text(GeneratedText {
+                                query: random_text_query(
+                                    rng,
+                                    &p.text.clone().unwrap_or_default(),
+                                    zipf.as_ref(),
+                                ),
+                                using: p.using.clone(),
+                                k: p.k,
+                                b: p.b,
+                            }),
                         },
                         using: p.using.clone(),
                         limit: p.limit,
@@ -775,24 +831,8 @@ impl ConfigSearchGenerator {
                         };
                         queries[idx].clone()
                     }
-                    TextQuerySource::Random {
-                        vocab_size,
-                        min_length,
-                        max_length,
-                        ..
-                    } => {
-                        let len = if max_length > min_length {
-                            rng.random_range(*min_length..=*max_length)
-                        } else {
-                            *min_length
-                        };
-                        match &state.text_zipf {
-                            Some(zipf) => random_text(rng, len, zipf),
-                            None => (0..len)
-                                .map(|_| format!("word_{}", rng.random_range(0..*vocab_size)))
-                                .collect::<Vec<_>>()
-                                .join(" "),
-                        }
+                    TextQuerySource::Random { .. } => {
+                        random_text_query(rng, source, state.text_zipf.as_ref())
                     }
                 };
                 GeneratedQuery {
@@ -1006,6 +1046,31 @@ mod tests {
         };
         assert_eq!((prefetch.using.as_str(), prefetch.limit), ("dense", 50));
         assert!(matches!(&prefetch.query, PrefetchQuery::Dense(v) if v.len() == 6));
+    }
+
+    #[test]
+    fn generates_text_prefetch_stage() {
+        let generator = build_gen(
+            "collection:\n  name: x\nrequests:\n  - kind: dense\n    size: 8\n    fusion: rrf\n    prefetch:\n      - using: dense\n        size: 8\n        limit: 10\n      - using: body\n        kind: text\n        limit: 10\n        k: 1.2\n        text: { type: random, vocab_size: 50, min_length: 2, max_length: 4, distribution: zipf }\n",
+        );
+        let mut rng = rand::rng();
+        for _ in 0..20 {
+            let q = generator.make_query(0, &mut rng);
+            let PrefetchQuery::Text(text) = &q.prefetch[1].query else {
+                panic!("expected a text stage");
+            };
+            assert_eq!(
+                (text.using.as_str(), text.k, text.b),
+                ("body", Some(1.2), None)
+            );
+            let words: Vec<_> = text.query.split(' ').collect();
+            assert!((2..=4).contains(&words.len()), "{}", text.query);
+            // Zipf ids run 1..=vocab_size, the same words the text payload is generated from.
+            for word in words {
+                let id: usize = word.strip_prefix("word_").unwrap().parse().unwrap();
+                assert!((1..=50).contains(&id), "{word}");
+            }
+        }
     }
 
     #[test]
