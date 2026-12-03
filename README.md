@@ -346,6 +346,19 @@ at least two stages, `weights` needs one entry per stage, and `rrf_k` and
 `weights` need `fusion: rrf`. A single prefetch without `fusion` stays the
 two-stage rescore described above.
 
+A stage can also be `kind: text`: BM25 over the text index of the payload field
+named in `using`, so dense plus BM25 text is a hybrid query too. Its words are
+generated like a `text` request's (below); only `type: random` is accepted.
+
+```yaml
+      - using: body                # stage 2: BM25 over the `body` text index
+        kind: text
+        limit: 200
+        k: 1.2                     # optional BM25 k1 and b
+        b: 0.75
+        text: { type: random, vocab_size: 100000, min_length: 2, max_length: 4, distribution: zipf }
+```
+
 #### BM25 over a text index
 
 A `text` request ranks points by BM25 over a payload field's text index, the

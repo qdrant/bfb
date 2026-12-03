@@ -187,6 +187,7 @@ impl ConfigSearchProcessor {
                         PrefetchQuery::Sparse(values, indices) => {
                             Query::new_nearest(VectorInput::new_sparse(indices.data, values))
                         }
+                        PrefetchQuery::Text(text) => text_query(text),
                     };
                     PrefetchQueryBuilder::default()
                         .query(query)
@@ -233,17 +234,10 @@ impl ConfigSearchProcessor {
             }),
             None => match main.expect("a query without fusion needs a vector or a text query") {
                 MainQuery::Text(text) => {
-                    let mut query = TextQueryBuilder::new(text.query);
-                    if let Some(k) = text.k {
-                        query = query.k(k);
-                    }
-                    if let Some(b) = text.b {
-                        query = query.b(b);
-                    }
                     // `using` names the payload field whose text index ranks the points.
                     request_builder
-                        .using(text.using)
-                        .query(Query::new_text(query))
+                        .using(text.using.clone())
+                        .query(text_query(text))
                 }
                 MainQuery::Vector(vector, name) => {
                     if let Some(name) = name.filter(|n| !n.is_empty()) {
@@ -494,6 +488,18 @@ impl Processor for ConfigSearchProcessor {
     }
 }
 
+/// A BM25 query over a text index, with its own `k` and `b` when set.
+fn text_query(text: GeneratedText) -> Query {
+    let mut query = TextQueryBuilder::new(text.query);
+    if let Some(k) = text.k {
+        query = query.k(k);
+    }
+    if let Some(b) = text.b {
+        query = query.b(b);
+    }
+    Query::new_text(query)
+}
+
 #[cfg(test)]
 mod tests {
     use clap::Parser;
@@ -632,6 +638,43 @@ mod tests {
             panic!("expected a nearest query on the sparse stage");
         };
         assert!(matches!(sparse.variant, Some(InputVariant::Sparse(s)) if !s.values.is_empty()));
+    }
+
+    /// A text stage sends BM25 over its payload field, next to a dense stage, for fusion.
+    #[test]
+    fn builds_a_dense_and_text_fusion_request() {
+        let yaml = "collection:\n  name: x\nrequests:\n  - kind: dense\n    size: 8\n    fusion: rrf\n    prefetch:\n      - using: dense\n        size: 8\n        limit: 100\n      - using: body\n        kind: text\n        limit: 100\n        b: 0.25\n";
+        let p = ConfigSearchProcessor::new(
+            Args::parse_from(vec!["bfb"]),
+            &parse(yaml, "test").unwrap(),
+            Arc::new(AtomicBool::new(false)),
+            vec![],
+        )
+        .unwrap();
+        let q = p.generator.make_query(0, &mut rand::rng());
+        let request = p
+            .create_request_builder(
+                None,
+                None,
+                None,
+                q.prefetch,
+                q.fusion,
+                SearchParamsBuilder::default(),
+            )
+            .build();
+        assert!(request.using.is_none());
+        assert_eq!(request.prefetch[1].using.as_deref(), Some("body"));
+        assert_eq!(request.prefetch[1].limit, Some(100));
+        let Some(QueryVariant::Text(text)) =
+            request.prefetch[1].query.clone().and_then(|q| q.variant)
+        else {
+            panic!("expected a text query on the second stage");
+        };
+        let Some(text_query::Scoring::Bm25(bm25)) = text.scoring else {
+            panic!("expected BM25 params");
+        };
+        assert_eq!((bm25.k, bm25.b), (None, Some(0.25)));
+        assert_eq!(text.query.split(' ').count(), 2);
     }
 
     /// Plain `fusion: rrf` with no parameters uses the server's own defaults.
