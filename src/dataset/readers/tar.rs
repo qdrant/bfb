@@ -111,6 +111,7 @@ impl TarReader {
                 vector: row.query,
                 ground_truth: row.closest_ids,
                 conditions: row.conditions,
+                text: row.text,
             })
             .collect())
     }
@@ -142,6 +143,9 @@ struct QueryRow {
     /// that predate it, `{}` in the `-no-filters` datasets.
     #[serde(default)]
     conditions: Option<Value>,
+    /// The query in words, for hybrid requests whose text stage reads the query set.
+    #[serde(default)]
+    text: Option<String>,
 }
 
 fn parse_f32_array(value: &Value) -> Option<Vec<f32>> {
@@ -195,6 +199,25 @@ mod tests {
         assert_eq!(entries[0].ground_truth, vec![1, 0]);
         assert_eq!(entries[1].vector, vec![4.0, 5.0, 6.0]);
         assert_eq!(entries[1].ground_truth, vec![0]);
+    }
+
+    #[test]
+    fn reads_query_text() {
+        let dir = tempfile::tempdir().unwrap();
+        write_dataset(dir.path());
+        std::fs::write(
+            dir.path().join("tests.jsonl"),
+            "{\"query\": [1.0, 2.0, 3.0], \"closest_ids\": [0], \"text\": \"alpha beta\"}\n\
+             {\"query\": [4.0, 5.0, 6.0], \"closest_ids\": [1]}\n",
+        )
+        .unwrap();
+
+        let entries = TarReader::open(dir.path())
+            .unwrap()
+            .read_query_set()
+            .unwrap();
+        assert_eq!(entries[0].text.as_deref(), Some("alpha beta"));
+        assert_eq!(entries[1].text, None);
     }
 
     #[test]

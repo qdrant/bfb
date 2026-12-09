@@ -12,6 +12,8 @@ pub struct QueryEntry<V> {
     /// carries one. Kept as JSON here and turned into a filter once at startup;
     /// the ground truth only holds for a search that applies it.
     pub conditions: Option<serde_json::Value>,
+    /// The query in words, for a text stage; only `tests.jsonl` carries it.
+    pub text: Option<String>,
 }
 
 /// A sparse query vector as `(index, value)` pairs — the `V` of a sparse

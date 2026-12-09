@@ -120,6 +120,10 @@ struct QueryDataset {
     /// The same queries as single vectors, indexed alongside `vectors`, for a
     /// two-stage query whose first stage searches a different vector.
     prefetch_vectors: Option<Vec<Vec<f32>>>,
+    /// No prefetch vectors shipped: a dense stage searches with the query's own vector.
+    prefetch_is_query: bool,
+    /// Each query in words, for a text stage reading the same row.
+    texts: Option<Vec<String>>,
     /// Ground-truth nearest-neighbor ids per query, used to score recall.
     ground_truth: Vec<Vec<u64>>,
     /// Filter each query was answered under, parallel to `vectors`. Its ground
@@ -145,15 +149,17 @@ enum QueryVectors {
 /// truth assumes.
 type SparseDatasetQuery = ((Vec<f32>, SparseIndices), Option<Vec<u64>>, Option<Filter>);
 
-/// A dense query drawn from a dataset query set: the vector, its ground truth,
-/// the filter that ground truth assumes, and the prefetch stage's own vector
-/// for the same query.
-type DatasetQuery = (
-    DenseQuery,
-    Option<Vec<u64>>,
-    Option<Filter>,
-    Option<Vec<f32>>,
-);
+/// One row of a dense query set, with everything a request built from it needs.
+struct DatasetQuery {
+    vector: DenseQuery,
+    expected_ids: Option<Vec<u64>>,
+    /// The filter the ground truth assumes.
+    filter: Option<Filter>,
+    /// The vector a dense prefetch stage searches with.
+    prefetch: Option<Vec<f32>>,
+    /// The query in words, for a text stage.
+    text: Option<String>,
+}
 
 /// Which kind of query a request will draw from a dataset.
 #[derive(Clone, Copy)]
@@ -169,6 +175,36 @@ impl QueryDataset {
     }
 }
 
+impl DatasetQuery {
+    /// A query no dataset supplied: no ground truth, filter, prefetch vector or text.
+    fn generated(vector: DenseQuery) -> Self {
+        DatasetQuery {
+            vector,
+            expected_ids: None,
+            filter: None,
+            prefetch: None,
+            text: None,
+        }
+    }
+}
+
+/// Every query's text, failing on the first row without one, since a text stage
+/// with no words would still run and fuse one list.
+fn query_texts(texts: Vec<Option<String>>, dataset: &str) -> anyhow::Result<Vec<String>> {
+    texts
+        .into_iter()
+        .enumerate()
+        .map(|(idx, text)| {
+            text.with_context(|| {
+                format!(
+                    "dataset {dataset:?}: query {idx} has no `text`; a dataset text source \
+                     needs one on every row"
+                )
+            })
+        })
+        .collect()
+}
+
 struct RequestState {
     dense_reader: Option<FBinReader>,
     /// Reference dataset used as the query source (dense or sparse).
@@ -176,6 +212,8 @@ struct RequestState {
     sparse_zipf: Option<rand_distr::Zipf<f64>>,
     /// Text requests with a file source: every query, read once at startup.
     text_queries: Option<Vec<String>>,
+    /// Next text of a dataset text request; shared by every worker, like a query set's.
+    text_cursor: AtomicUsize,
     /// Text requests with a zipf-distributed random source.
     text_zipf: Option<rand_distr::Zipf<f64>>,
     /// Parallel to the request's prefetches; `Some` only for zipf-distributed text stages.
@@ -420,6 +458,21 @@ impl ConfigSearchGenerator {
                 } => (Some(Self::read_text_queries(datasets_dir, path)?), None),
                 SearchRequestConfig::Text {
                     source:
+                        TextQuerySource::Dataset {
+                            dataset: Some(dataset),
+                        },
+                    ..
+                } => {
+                    let rows = DatasetReader::open(datasets_dir, dataset)?
+                        .read_dense_query_set()
+                        .with_context(|| {
+                            format!("failed to read query set of {:?}", dataset.name)
+                        })?;
+                    let texts = rows.into_iter().map(|row| row.text).collect();
+                    (Some(query_texts(texts, &dataset.name)?), None)
+                }
+                SearchRequestConfig::Text {
+                    source:
                         TextQuerySource::Random {
                             vocab_size,
                             distribution: DistributionKind::Zipf,
@@ -451,6 +504,9 @@ impl ConfigSearchGenerator {
                                 datasets_dir,
                                 QueryKind::Dense,
                                 !prefetch.is_empty(),
+                                prefetch.iter().any(|p| {
+                                    matches!(p.text, Some(TextQuerySource::Dataset { .. }))
+                                }),
                             )?),
                         ),
                         VectorSource::Random => (None, None),
@@ -474,6 +530,7 @@ impl ConfigSearchGenerator {
                                 dataset,
                                 datasets_dir,
                                 QueryKind::Sparse,
+                                false,
                                 false,
                             )?),
                             None,
@@ -510,6 +567,7 @@ impl ConfigSearchGenerator {
                 query_dataset,
                 sparse_zipf,
                 text_queries,
+                text_cursor: AtomicUsize::new(0),
                 text_zipf,
                 prefetch_text_zipf,
                 filters: FilterGenerator::new(filters, &mut rng),
@@ -565,6 +623,7 @@ impl ConfigSearchGenerator {
         datasets_dir: &Path,
         kind: QueryKind,
         needs_prefetch: bool,
+        needs_text: bool,
     ) -> anyhow::Result<QueryDataset> {
         let reader = DatasetReader::open(datasets_dir, dataset)?;
         let num_queries = reader.num_queries();
@@ -578,6 +637,7 @@ impl ConfigSearchGenerator {
         // Conditions are parsed once here, so a malformed query set fails at
         // startup and the timed path only ever clones a ready-made filter.
         let mut filters: Vec<Option<Filter>> = Vec::with_capacity(num_queries);
+        let mut row_texts: Vec<Option<String>> = Vec::new();
         let (vectors, ground_truth) = match kind {
             // A multivector dataset's query set is ragged, so a dense request
             // reading from one sends the query's sub-vectors, not a lone vector.
@@ -594,6 +654,7 @@ impl ConfigSearchGenerator {
                     vectors.push(row.vector);
                     ground_truth.push(row.ground_truth);
                     filters.push(Self::parse_conditions(&row.conditions, &dataset.name, idx)?);
+                    row_texts.push(row.text);
                 }
                 (QueryVectors::MultiDense(vectors), ground_truth)
             }
@@ -610,6 +671,7 @@ impl ConfigSearchGenerator {
                     vectors.push(row.vector);
                     ground_truth.push(row.ground_truth);
                     filters.push(Self::parse_conditions(&row.conditions, &dataset.name, idx)?);
+                    row_texts.push(row.text);
                 }
                 (QueryVectors::Dense(vectors), ground_truth)
             }
@@ -645,7 +707,12 @@ impl ConfigSearchGenerator {
         // The prefetch searches a different vector of the same point, so its
         // query must be the same query: drawn from the set by the same index,
         // never generated beside it.
-        let prefetch_vectors = if needs_prefetch {
+        // A single-vector query set with no prefetch vectors: the row's own vector
+        // serves the dense stage, so it is the same query by construction.
+        let prefetch_is_query = needs_prefetch
+            && !reader.has_prefetch_queries()
+            && matches!(vectors, QueryVectors::Dense(_));
+        let prefetch_vectors = if needs_prefetch && !prefetch_is_query {
             if !reader.has_prefetch_queries() {
                 anyhow::bail!(
                     "dataset {:?} ships no queries/prefetch.npy, but the request has a \
@@ -667,9 +734,17 @@ impl ConfigSearchGenerator {
             None
         };
 
+        let texts = if needs_text {
+            Some(query_texts(row_texts, &dataset.name)?)
+        } else {
+            None
+        };
+
         Ok(QueryDataset {
             vectors,
             prefetch_vectors,
+            prefetch_is_query,
+            texts,
             ground_truth,
             filters,
             num_queries,
@@ -711,27 +786,32 @@ impl ConfigSearchGenerator {
                 rrf_k,
                 weights,
             } => {
-                let (vector, expected_ids, dataset_filter, dataset_prefetch) =
-                    if let Some(query_dataset) = &state.query_dataset {
-                        Self::read_dataset_query(query_dataset)
-                    } else if let Some(multivector) = multivector {
-                        // Validation allows multivector only with random queries.
-                        let is_uint = *datatype == DatatypeKind::Uint8;
-                        let vectors = (0..multivector.count)
-                            .map(|_| random_dense_vector(rng, *size as usize, is_uint))
-                            .collect();
-                        (DenseQuery::Multi(vectors), None, None, None)
-                    } else {
-                        let vector = Self::gen_dense_vector(
-                            rng,
-                            *size as usize,
-                            *datatype,
-                            source,
-                            state.dense_reader.as_ref(),
-                            req_id,
-                        );
-                        (DenseQuery::Single(vector), None, None, None)
-                    };
+                let DatasetQuery {
+                    vector,
+                    expected_ids,
+                    filter: dataset_filter,
+                    prefetch: dataset_prefetch,
+                    text: mut dataset_text,
+                } = if let Some(query_dataset) = &state.query_dataset {
+                    Self::read_dataset_query(query_dataset)
+                } else if let Some(multivector) = multivector {
+                    // Validation allows multivector only with random queries.
+                    let is_uint = *datatype == DatatypeKind::Uint8;
+                    let vectors = (0..multivector.count)
+                        .map(|_| random_dense_vector(rng, *size as usize, is_uint))
+                        .collect();
+                    DatasetQuery::generated(DenseQuery::Multi(vectors))
+                } else {
+                    let vector = Self::gen_dense_vector(
+                        rng,
+                        *size as usize,
+                        *datatype,
+                        source,
+                        state.dense_reader.as_ref(),
+                        req_id,
+                    );
+                    DatasetQuery::generated(DenseQuery::Single(vector))
+                };
                 // A dataset supplies the prefetch's own query, for the first dense stage;
                 // every other stage generates one.
                 let mut dataset_prefetch = dataset_prefetch;
@@ -755,11 +835,16 @@ impl ConfigSearchGenerator {
                                 PrefetchQuery::Sparse(values, indices)
                             }
                             PrefetchKind::Text => PrefetchQuery::Text(GeneratedText {
-                                query: random_text_query(
-                                    rng,
-                                    &p.text.clone().unwrap_or_default(),
-                                    zipf.as_ref(),
-                                ),
+                                query: match &p.text {
+                                    Some(TextQuerySource::Dataset { .. }) => dataset_text
+                                        .take()
+                                        .expect("a dataset text stage opens the query set's texts"),
+                                    _ => random_text_query(
+                                        rng,
+                                        &p.text.clone().unwrap_or_default(),
+                                        zipf.as_ref(),
+                                    ),
+                                },
                                 using: p.using.clone(),
                                 k: p.k,
                                 b: p.b,
@@ -776,7 +861,8 @@ impl ConfigSearchGenerator {
                     text: None,
                     filter: dataset_filter.or_else(|| state.filters.build(rng)),
                     idf_corpus: None,
-                    expected_ids,
+                    // Ground truth describes the dense search alone, not a fused ranking.
+                    expected_ids: if fusion.is_some() { None } else { expected_ids },
                     prefetch,
                     fusion: fusion.map(|kind| FusionSpec {
                         kind,
@@ -834,6 +920,14 @@ impl ConfigSearchGenerator {
                     TextQuerySource::Random { .. } => {
                         random_text_query(rng, source, state.text_zipf.as_ref())
                     }
+                    TextQuerySource::Dataset { .. } => {
+                        let queries = state
+                            .text_queries
+                            .as_ref()
+                            .expect("a dataset source is read at startup");
+                        let idx = state.text_cursor.fetch_add(1, Ordering::Relaxed);
+                        queries[idx % queries.len()].clone()
+                    }
                 };
                 GeneratedQuery {
                     dense: None,
@@ -873,15 +967,18 @@ impl ConfigSearchGenerator {
                 panic!("dense request drew from a query set opened as sparse")
             }
         };
-        (
+        let prefetch = match (&query_dataset.prefetch_vectors, &vector) {
+            (Some(vectors), _) => Some(vectors[idx].clone()),
+            (None, DenseQuery::Single(v)) if query_dataset.prefetch_is_query => Some(v.clone()),
+            _ => None,
+        };
+        DatasetQuery {
             vector,
-            Some(query_dataset.ground_truth[idx].clone()),
-            query_dataset.filters[idx].clone(),
-            query_dataset
-                .prefetch_vectors
-                .as_ref()
-                .map(|vectors| vectors[idx].clone()),
-        )
+            expected_ids: Some(query_dataset.ground_truth[idx].clone()),
+            filter: query_dataset.filters[idx].clone(),
+            prefetch,
+            text: query_dataset.texts.as_ref().map(|texts| texts[idx].clone()),
+        }
     }
 
     /// Take the next sparse query vector and its ground-truth ids from a dataset.
@@ -1268,5 +1365,166 @@ mod tests {
         );
         let mut rng = rand::rng();
         assert!(generator.make_query(0, &mut rng).idf_corpus.is_none());
+    }
+
+    const TEXT_ROWS: &str = "{\"query\": [1.0, 0.0, 0.0, 0.0], \"closest_ids\": [0], \"text\": \"alpha beta\"}\n\
+                             {\"query\": [0.0, 1.0, 0.0, 0.0], \"closest_ids\": [1], \"text\": \"gamma\"}\n";
+
+    const TEXT_SET: &str = "{ type: dataset, name: fiqa, format: tar, path: fiqa }";
+
+    /// A `tar` query set of two rows, each with a vector and a text.
+    fn text_dataset(rows: &str) -> tempfile::TempDir {
+        let datasets_dir = tempfile::tempdir().unwrap();
+        let dir = datasets_dir.path().join("fiqa");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("vectors.npy"),
+            crate::dataset::fixtures::make_ramp_npy(0, 2, 4),
+        )
+        .unwrap();
+        std::fs::write(dir.join("tests.jsonl"), rows).unwrap();
+        datasets_dir
+    }
+
+    fn build_on(yaml: &str, datasets_dir: &Path) -> anyhow::Result<ConfigSearchGenerator> {
+        let config: SearchConfig = serde_yaml::from_str(yaml).unwrap();
+        config.validate().unwrap();
+        ConfigSearchGenerator::new_with_datasets_dir(&config, datasets_dir)
+    }
+
+    fn fused_on_text_set() -> String {
+        format!(
+            "collection:\n  name: x\nrequests:\n  - kind: dense\n    source: {TEXT_SET}\n    fusion: rrf\n    prefetch:\n      - using: dense\n        size: 4\n        limit: 10\n      - using: body\n        kind: text\n        limit: 10\n        text: {{ type: dataset }}\n"
+        )
+    }
+
+    fn text_request_on(source: &str) -> String {
+        format!(
+            "collection:\n  name: x\nrequests:\n  - kind: text\n    using: body\n    source: {source}\n"
+        )
+    }
+
+    #[test]
+    fn fused_dataset_query_pairs_vector_and_text() {
+        let datasets_dir = text_dataset(TEXT_ROWS);
+        let generator = build_on(&fused_on_text_set(), datasets_dir.path()).unwrap();
+        let rows = [
+            (vec![1.0, 0.0, 0.0, 0.0], "alpha beta"),
+            (vec![0.0, 1.0, 0.0, 0.0], "gamma"),
+        ];
+        let mut rng = rand::rng();
+        for i in 0..4 {
+            let q = generator.make_query_for(0, i, &mut rng);
+            let (vector, text) = &rows[i % 2];
+            assert!(matches!(&q.prefetch[0].query, PrefetchQuery::Dense(v) if v == vector));
+            let PrefetchQuery::Text(t) = &q.prefetch[1].query else {
+                panic!("stage 1 is a text stage");
+            };
+            assert_eq!(t.query, *text);
+            assert!(q.dense.is_none());
+            assert_eq!(
+                q.expected_ids, None,
+                "ground truth describes the dense search alone"
+            );
+        }
+    }
+
+    #[test]
+    fn rescore_on_tar_set_keeps_recall() {
+        let datasets_dir = text_dataset(TEXT_ROWS);
+        let yaml = format!(
+            "collection:\n  name: x\nrequests:\n  - kind: dense\n    using: other\n    source: {TEXT_SET}\n    prefetch:\n      using: dense\n      size: 4\n      limit: 10\n"
+        );
+        let generator = build_on(&yaml, datasets_dir.path()).unwrap();
+        let q = generator.make_query_for(0, 0, &mut rand::rng());
+        assert!(
+            matches!(&q.prefetch[0].query, PrefetchQuery::Dense(v) if v == &vec![1.0, 0.0, 0.0, 0.0])
+        );
+        assert_eq!(q.expected_ids, Some(vec![0]));
+    }
+
+    #[test]
+    fn dataset_text_request_walks_texts() {
+        let datasets_dir = text_dataset(TEXT_ROWS);
+        let generator = build_on(&text_request_on(TEXT_SET), datasets_dir.path()).unwrap();
+        let mut rng = rand::rng();
+        for (req_id, expected) in ["alpha beta", "gamma", "alpha beta"].iter().enumerate() {
+            let q = generator.make_query_for(0, req_id, &mut rng);
+            assert_eq!(q.text.unwrap().query, *expected);
+            assert_eq!(q.expected_ids, None);
+        }
+    }
+
+    #[test]
+    fn dataset_text_without_text_fails() {
+        let rows = TEXT_ROWS.replace(", \"text\": \"gamma\"", "");
+        let datasets_dir = text_dataset(&rows);
+        for yaml in [fused_on_text_set(), text_request_on(TEXT_SET)] {
+            let err = format!("{:#}", build_on(&yaml, datasets_dir.path()).err().unwrap());
+            assert!(err.contains("query 1 has no `text`"), "{err}");
+        }
+    }
+
+    #[test]
+    fn dataset_text_on_h5_fails() {
+        use hdf5_pure_rust::WritableFile;
+
+        let datasets_dir = tempfile::tempdir().unwrap();
+        let h5_path = datasets_dir.path().join("glove/glove.hdf5");
+        std::fs::create_dir_all(h5_path.parent().unwrap()).unwrap();
+        {
+            let mut wf = WritableFile::create(&h5_path).unwrap();
+            let train: Vec<f32> = (0..8).map(|x| x as f32).collect();
+            wf.new_dataset_builder("train")
+                .shape(&[2, 4])
+                .write(&train)
+                .unwrap();
+            wf.new_dataset_builder("test")
+                .shape(&[2, 4])
+                .write(&train)
+                .unwrap();
+            let neighbors: Vec<i32> = vec![0, 1];
+            wf.new_dataset_builder("neighbors")
+                .shape(&[2, 1])
+                .write(&neighbors)
+                .unwrap();
+            wf.close().unwrap();
+        }
+        let yaml =
+            text_request_on("{ type: dataset, name: glove, format: h5, path: glove/glove.hdf5 }");
+        let err = format!("{:#}", build_on(&yaml, datasets_dir.path()).err().unwrap());
+        assert!(err.contains("query 0 has no `text`"), "{err}");
+    }
+
+    #[test]
+    fn dataset_text_on_multivector_set_fails() {
+        use crate::dataset::fixtures::write_multivector_dataset;
+
+        let datasets_dir = tempfile::tempdir().unwrap();
+        let dir = datasets_dir.path().join("colbert");
+        write_multivector_dataset(
+            &dir,
+            &[0, 2, 2, 5],
+            &[0, 2, 3],
+            &[0, 2, 1, 2],
+            2,
+            3,
+            Some(6),
+        );
+        let yaml = "collection:\n  name: x\nrequests:\n  - kind: dense\n    source: { type: dataset, name: colbert, format: multivector, path: colbert }\n    fusion: rrf\n    prefetch:\n      - using: dense\n        size: 6\n        limit: 10\n      - using: body\n        kind: text\n        limit: 10\n        text: { type: dataset }\n";
+        let err = format!("{:#}", build_on(yaml, datasets_dir.path()).err().unwrap());
+        assert!(err.contains("query 0 has no `text`"), "{err}");
+    }
+
+    #[test]
+    fn dataset_text_request_advances_within_a_batch() {
+        // A batch generates every query with the same `req_id`.
+        let datasets_dir = text_dataset(TEXT_ROWS);
+        let generator = build_on(&text_request_on(TEXT_SET), datasets_dir.path()).unwrap();
+        let mut rng = rand::rng();
+        let texts: Vec<String> = (0..3)
+            .map(|_| generator.make_query_for(0, 0, &mut rng).text.unwrap().query)
+            .collect();
+        assert_eq!(texts, ["alpha beta", "gamma", "alpha beta"]);
     }
 }
