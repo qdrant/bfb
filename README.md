@@ -348,7 +348,7 @@ two-stage rescore described above.
 
 A stage can also be `kind: text`: BM25 over the text index of the payload field
 named in `using`, so dense plus BM25 text is a hybrid query too. Its words are
-generated like a `text` request's (below); only `type: random` is accepted.
+generated like a `text` request's (below), or read from a dataset.
 
 ```yaml
       - using: body                # stage 2: BM25 over the `body` text index
@@ -358,6 +358,32 @@ generated like a `text` request's (below); only `type: random` is accepted.
         b: 0.75
         text: { type: random, vocab_size: 100000, min_length: 2, max_length: 4, distribution: zipf }
 ```
+
+On a real corpus both halves must be the same query. A `tar` dataset whose
+`tests.jsonl` rows carry a `text` beside `query` supplies both: the dense stage
+searches with the row's `query`, and a stage with `text: { type: dataset }`
+takes the same row's `text`. bfb refuses a query set with a row missing its
+`text`. A dataset request takes one dense stage, and each text stage names its
+`text` source. A fused request reports no recall: the dataset's ground truth
+describes the dense search alone.
+
+```yaml
+requests:
+  - kind: dense
+    source: { type: dataset, name: fiqa-hybrid, format: tar, path: fiqa-hybrid }
+    fusion: rrf
+    prefetch:
+      - using: dense
+        size: 384
+        limit: 100
+      - using: text
+        kind: text
+        limit: 100
+        text: { type: dataset }
+```
+
+A `kind: text` request reads the same texts in order with
+`source: { type: dataset, name: …, format: tar, path: … }`.
 
 #### BM25 over a text index
 
@@ -371,7 +397,7 @@ requests:
     using: body                    # payload field with a scoring text index
     k: 1.2                         # optional, BM25 term-frequency saturation
     b: 0.75                        # optional, BM25 length normalization, 0..1
-    source:                        # random words, or `type: file`
+    source:                        # random words, `type: file` or `type: dataset`
       type: random
       vocab_size: 20000
       min_length: 2

@@ -12,6 +12,7 @@ use crate::config::{
     SparseSource, VectorSource, default_collection_name, string_or_struct,
     validate_file_source_path,
 };
+use crate::dataset::DatasetConfig;
 
 /// Top-level document: `{ collection: { name }, requests: [ … ] }`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,6 +122,12 @@ pub enum TextQuerySource {
         path: String,
         #[serde(default)]
         strategy: FileStrategy,
+    },
+    /// Query texts from a dataset's query set (`tests.jsonl` `text`). A text stage
+    /// takes no fields: it reads the row its request's dense vector came from.
+    Dataset {
+        #[serde(default, flatten)]
+        dataset: Option<Box<DatasetConfig>>,
     },
 }
 
@@ -372,18 +379,62 @@ impl SearchRequestConfig {
                             bail!("{at}: a text stage takes `text`, not a sparse `source`");
                         }
                         match &stage.text {
+                            // Random words miss a real corpus, so a dataset request says which it wants.
+                            None if matches!(source, VectorSource::Dataset { .. }) => bail!(
+                                "{at}: a text stage on a dataset request needs `text`: \
+                                 `{{ type: dataset }}` or `{{ type: random }}`"
+                            ),
                             None => {}
                             Some(source @ TextQuerySource::Random { .. }) => {
                                 validate_random_text(&at, source)?
                             }
+                            Some(TextQuerySource::Dataset { dataset: Some(_) }) => {
+                                bail!(
+                                    "{at}: a text stage reads the request's dataset; drop its \
+                                     dataset fields"
+                                )
+                            }
+                            Some(TextQuerySource::Dataset { dataset: None }) => {
+                                if !matches!(source, VectorSource::Dataset { .. }) {
+                                    bail!(
+                                        "{at}: `text: {{ type: dataset }}` needs the request's \
+                                         `source` to be a dataset"
+                                    )
+                                }
+                            }
                             Some(TextQuerySource::File { .. }) => {
                                 bail!(
-                                    "{at}: text prefetch queries must be generated: `type: random`"
+                                    "{at}: text prefetch queries must be `type: random` or \
+                                     `type: dataset`"
                                 )
                             }
                         }
                         validate_bm25(&at, stage.k, stage.b)?;
                     }
+                }
+            }
+            // The row's one text goes to one stage; a second would have none left.
+            let dataset_text_stages = prefetch
+                .iter()
+                .filter(|p| matches!(p.text, Some(TextQuerySource::Dataset { .. })))
+                .count();
+            if dataset_text_stages > 1 {
+                bail!(
+                    "requests[{index}]: one text stage per request can read the dataset; \
+                     got {dataset_text_stages}"
+                );
+            }
+            // The row's one prefetch vector goes to one stage; a second would search noise.
+            if matches!(source, VectorSource::Dataset { .. }) {
+                let dense_stages = prefetch
+                    .iter()
+                    .filter(|p| p.kind == PrefetchKind::Dense)
+                    .count();
+                if dense_stages > 1 {
+                    bail!(
+                        "requests[{index}]: one dense stage per request can read the dataset; \
+                         got {dense_stages}"
+                    );
                 }
             }
             if !prefetch.is_empty() && matches!(source, VectorSource::File { .. }) {
@@ -469,6 +520,12 @@ impl SearchRequestConfig {
                     TextQuerySource::File { path, .. } => {
                         validate_file_source_path(path).with_context(|| at.clone())?
                     }
+                    TextQuerySource::Dataset { dataset: None } => bail!(
+                        "{at}: `type: dataset` names no dataset; add `name`, `format` and `path`"
+                    ),
+                    TextQuerySource::Dataset {
+                        dataset: Some(dataset),
+                    } => dataset.validate_inline()?,
                 }
             }
             SearchRequestConfig::Sparse { using, source, .. } => {
@@ -683,7 +740,8 @@ requests:
         };
         let random = "text: { type: random, vocab_size: 1000, min_length: 1, max_length: 3, distribution: zipf }";
         assert!(
-            bad(random, "text: { type: file, path: q.txt }").contains("must be generated"),
+            bad(random, "text: { type: file, path: q.txt }")
+                .contains("must be `type: random` or `type: dataset`"),
             "a file source has no per-stage reader"
         );
         assert!(
@@ -702,6 +760,74 @@ requests:
         // Without `text` the stage draws two random words, like a text request.
         let no_text = TEXT_FUSION_YAML.replace(&format!("        {random}\n"), "");
         parse(&no_text, "test").unwrap();
+    }
+
+    const DATASET_TEXT_FUSION_YAML: &str = "collection:\n  name: x\nrequests:\n  - kind: dense\n    source: { type: dataset, name: fiqa, format: tar, path: fiqa }\n    fusion: rrf\n    prefetch:\n      - using: dense\n        size: 4\n        limit: 10\n      - using: body\n        kind: text\n        limit: 10\n        text: { type: dataset }\n";
+
+    const DATASET_TEXT_REQUEST_YAML: &str = "collection:\n  name: x\nrequests:\n  - kind: text\n    using: body\n    source: { type: dataset, name: fiqa, format: tar, path: fiqa }\n";
+
+    #[test]
+    fn parses_dataset_text_stage() {
+        let cfg = parse(DATASET_TEXT_FUSION_YAML, "test").unwrap();
+        let SearchRequestConfig::Dense { prefetch, .. } = &cfg.requests[0] else {
+            panic!("expected a dense request");
+        };
+        assert!(matches!(
+            prefetch[1].text,
+            Some(TextQuerySource::Dataset { dataset: None })
+        ));
+    }
+
+    #[test]
+    fn parses_dataset_text_request() {
+        let cfg = parse(DATASET_TEXT_REQUEST_YAML, "test").unwrap();
+        let SearchRequestConfig::Text {
+            source: TextQuerySource::Dataset { dataset },
+            ..
+        } = &cfg.requests[0]
+        else {
+            panic!("expected a dataset text request");
+        };
+        assert_eq!(dataset.as_ref().unwrap().name, "fiqa");
+    }
+
+    #[test]
+    fn rejects_bad_dataset_text() {
+        let bad = |yaml: String| format!("{:#}", parse(&yaml, "test").unwrap_err());
+        let dataset_source = "source: { type: dataset, name: fiqa, format: tar, path: fiqa }";
+        assert!(
+            bad(DATASET_TEXT_FUSION_YAML.replace(dataset_source, "size: 4"))
+                .contains("needs the request's `source` to be a dataset")
+        );
+        assert!(
+            bad(DATASET_TEXT_FUSION_YAML.replace(
+                "text: { type: dataset }",
+                "text: { type: dataset, name: x, format: tar, path: x }"
+            ))
+            .contains("reads the request's dataset")
+        );
+        assert!(
+            bad(DATASET_TEXT_REQUEST_YAML.replace(dataset_source, "source: { type: dataset }"))
+                .contains("names no dataset")
+        );
+        let second_stage = "        text: { type: dataset }\n";
+        assert!(
+            bad(DATASET_TEXT_FUSION_YAML.replace(
+                second_stage,
+                &format!("{second_stage}      - using: title\n        kind: text\n        limit: 10\n{second_stage}")
+            ))
+            .contains("one text stage per request can read the dataset")
+        );
+        let dense_stage = "      - using: dense\n        size: 4\n        limit: 10\n";
+        assert!(
+            bad(DATASET_TEXT_FUSION_YAML
+                .replace(dense_stage, &format!("{dense_stage}{dense_stage}")))
+            .contains("one dense stage per request can read the dataset")
+        );
+        assert!(
+            bad(DATASET_TEXT_FUSION_YAML.replace(second_stage, ""))
+                .contains("a text stage on a dataset request needs `text`")
+        );
     }
 
     #[test]

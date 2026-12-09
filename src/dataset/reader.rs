@@ -183,6 +183,7 @@ impl DatasetReader {
                 ground_truth: self.query_ground_truth(idx)?,
                 // Only the tar layout has a `conditions` field.
                 conditions: None,
+                text: None,
             });
         }
         Ok(rows)
@@ -226,6 +227,7 @@ impl DatasetReader {
                 vector: self.query_multi_dense_vector(idx)?,
                 ground_truth: self.query_ground_truth(idx)?,
                 conditions: None,
+                text: None,
             });
         }
         Ok(rows)
@@ -240,6 +242,7 @@ impl DatasetReader {
                 vector: self.query_sparse_vector(idx)?,
                 ground_truth: self.query_ground_truth(idx)?,
                 conditions: None,
+                text: None,
             });
         }
         Ok(rows)
