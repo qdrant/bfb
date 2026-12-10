@@ -110,6 +110,9 @@ pub struct QueryPhase {
     pub request_time: Option<Summary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub precision: Option<PrecisionSummary>,
+    /// nDCG@k against the dataset's relevant ids, one sample per query-set row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ndcg: Option<PrecisionSummary>,
 }
 
 /// Distribution of a timing series. Percentiles use the legacy `index = floor(n * q)` rule on sorted data (upper-median for even `n`).
@@ -304,7 +307,20 @@ mod tests {
             server_time: Summary::from_sorted(&timings(&[marker])),
             request_time: None,
             precision: PrecisionSummary::new(vec![1.0]),
+            ndcg: None,
         }
+    }
+
+    #[test]
+    fn ndcg_is_reported_only_when_measured() {
+        let json = serde_json::to_value(phase(1.0)).unwrap();
+        assert!(json.get("ndcg").is_none());
+        let measured = QueryPhase {
+            ndcg: PrecisionSummary::new(vec![0.25, 0.75]),
+            ..phase(1.0)
+        };
+        let json = serde_json::to_value(measured).unwrap();
+        assert_eq!(json["ndcg"]["avg"], 0.5);
     }
 
     fn doc(results: PhaseResults) -> BenchmarkResults {

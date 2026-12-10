@@ -138,6 +138,12 @@ pub async fn process<P: Processor + Sync>(
         println!("Avg precision@10: {}", precision.avg);
         println!("Median precision@10: {}", precision.p50);
     }
+    let ndcg = PrecisionSummary::new(processor.ndcgs());
+    if let Some(ndcg) = &ndcg {
+        println!("--- nDCG ---");
+        println!("Avg nDCG@{}: {}", args.search_limit, ndcg.avg);
+        println!("Median nDCG@{}: {}", args.search_limit, ndcg.p50);
+    }
 
     let phase = QueryPhase {
         duration_secs,
@@ -148,6 +154,7 @@ pub async fn process<P: Processor + Sync>(
         server_time,
         request_time,
         precision,
+        ndcg,
     };
 
     if let Some(jsonl_path) = &args.jsonl_searches {

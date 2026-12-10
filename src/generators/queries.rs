@@ -105,6 +105,16 @@ pub struct GeneratedQuery {
     /// Set when the prefetches are fused rather than rescored; the query then
     /// carries no vector of its own.
     pub fusion: Option<FusionSpec>,
+    /// The dataset row's relevant ids, for nDCG; set for dense, fused and dataset-text queries.
+    pub relevance: Option<Relevance>,
+}
+
+/// Point ids judged relevant to one query of a dataset's query set.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Relevance {
+    /// The row's index in the query set, so a query the cursor revisits counts once.
+    pub query_idx: usize,
+    pub ids: Vec<u64>,
 }
 
 /// A reference dataset's query set, held in memory, with a cursor that hands out
@@ -126,6 +136,8 @@ struct QueryDataset {
     texts: Option<Vec<String>>,
     /// Ground-truth nearest-neighbor ids per query, used to score recall.
     ground_truth: Vec<Vec<u64>>,
+    /// Relevant ids per query, parallel to `ground_truth`; `None` for a row without them.
+    relevant_ids: Vec<Option<Vec<u64>>>,
     /// Filter each query was answered under, parallel to `vectors`. Its ground
     /// truth only holds for a search that applies it, so this is not optional
     /// decoration — dropping it scores the search against the answers to a
@@ -159,6 +171,7 @@ struct DatasetQuery {
     prefetch: Option<Vec<f32>>,
     /// The query in words, for a text stage.
     text: Option<String>,
+    relevance: Option<Relevance>,
 }
 
 /// Which kind of query a request will draw from a dataset.
@@ -184,6 +197,7 @@ impl DatasetQuery {
             filter: None,
             prefetch: None,
             text: None,
+            relevance: None,
         }
     }
 }
@@ -212,6 +226,8 @@ struct RequestState {
     sparse_zipf: Option<rand_distr::Zipf<f64>>,
     /// Text requests with a file source: every query, read once at startup.
     text_queries: Option<Vec<String>>,
+    /// Relevant ids parallel to `text_queries`, for a dataset text source.
+    text_relevant_ids: Vec<Option<Vec<u64>>>,
     /// Next text of a dataset text request; shared by every worker, like a query set's.
     text_cursor: AtomicUsize,
     /// Text requests with a zipf-distributed random source.
@@ -451,11 +467,15 @@ impl ConfigSearchGenerator {
         let mut per_request = Vec::with_capacity(config.requests.len());
 
         for req in &config.requests {
-            let (text_queries, text_zipf) = match req {
+            let (text_queries, text_relevant_ids, text_zipf) = match req {
                 SearchRequestConfig::Text {
                     source: TextQuerySource::File { path, .. },
                     ..
-                } => (Some(Self::read_text_queries(datasets_dir, path)?), None),
+                } => (
+                    Some(Self::read_text_queries(datasets_dir, path)?),
+                    Vec::new(),
+                    None,
+                ),
                 SearchRequestConfig::Text {
                     source:
                         TextQuerySource::Dataset {
@@ -468,8 +488,11 @@ impl ConfigSearchGenerator {
                         .with_context(|| {
                             format!("failed to read query set of {:?}", dataset.name)
                         })?;
-                    let texts = rows.into_iter().map(|row| row.text).collect();
-                    (Some(query_texts(texts, &dataset.name)?), None)
+                    let (texts, relevant_ids) = rows
+                        .into_iter()
+                        .map(|row| (row.text, row.relevant_ids))
+                        .unzip();
+                    (Some(query_texts(texts, &dataset.name)?), relevant_ids, None)
                 }
                 SearchRequestConfig::Text {
                     source:
@@ -479,8 +502,8 @@ impl ConfigSearchGenerator {
                             ..
                         },
                     ..
-                } => (None, Some(create_zipf(*vocab_size))),
-                _ => (None, None),
+                } => (None, Vec::new(), Some(create_zipf(*vocab_size))),
+                _ => (None, Vec::new(), None),
             };
             let (dense_reader, query_dataset, sparse_zipf, filters, idf_corpus) = match req {
                 SearchRequestConfig::Text { filters, .. } => {
@@ -567,6 +590,7 @@ impl ConfigSearchGenerator {
                 query_dataset,
                 sparse_zipf,
                 text_queries,
+                text_relevant_ids,
                 text_cursor: AtomicUsize::new(0),
                 text_zipf,
                 prefetch_text_zipf,
@@ -638,6 +662,7 @@ impl ConfigSearchGenerator {
         // startup and the timed path only ever clones a ready-made filter.
         let mut filters: Vec<Option<Filter>> = Vec::with_capacity(num_queries);
         let mut row_texts: Vec<Option<String>> = Vec::new();
+        let mut relevant_ids: Vec<Option<Vec<u64>>> = Vec::new();
         let (vectors, ground_truth) = match kind {
             // A multivector dataset's query set is ragged, so a dense request
             // reading from one sends the query's sub-vectors, not a lone vector.
@@ -655,6 +680,7 @@ impl ConfigSearchGenerator {
                     ground_truth.push(row.ground_truth);
                     filters.push(Self::parse_conditions(&row.conditions, &dataset.name, idx)?);
                     row_texts.push(row.text);
+                    relevant_ids.push(row.relevant_ids);
                 }
                 (QueryVectors::MultiDense(vectors), ground_truth)
             }
@@ -672,6 +698,7 @@ impl ConfigSearchGenerator {
                     ground_truth.push(row.ground_truth);
                     filters.push(Self::parse_conditions(&row.conditions, &dataset.name, idx)?);
                     row_texts.push(row.text);
+                    relevant_ids.push(row.relevant_ids);
                 }
                 (QueryVectors::Dense(vectors), ground_truth)
             }
@@ -746,6 +773,7 @@ impl ConfigSearchGenerator {
             prefetch_is_query,
             texts,
             ground_truth,
+            relevant_ids,
             filters,
             num_queries,
             cursor: AtomicUsize::new(0),
@@ -792,6 +820,7 @@ impl ConfigSearchGenerator {
                     filter: dataset_filter,
                     prefetch: dataset_prefetch,
                     text: mut dataset_text,
+                    relevance,
                 } = if let Some(query_dataset) = &state.query_dataset {
                     Self::read_dataset_query(query_dataset)
                 } else if let Some(multivector) = multivector {
@@ -869,6 +898,7 @@ impl ConfigSearchGenerator {
                         rrf_k: *rrf_k,
                         weights: weights.clone(),
                     }),
+                    relevance,
                 }
             }
             SearchRequestConfig::Sparse {
@@ -896,6 +926,7 @@ impl ConfigSearchGenerator {
                     idf_corpus: state.idf_corpus.build(rng),
                     expected_ids,
                     prefetch: Vec::new(),
+                    relevance: None,
                 }
             }
             SearchRequestConfig::Text {
@@ -905,6 +936,7 @@ impl ConfigSearchGenerator {
                 k,
                 b,
             } => {
+                let mut relevance = None;
                 let query = match source {
                     TextQuerySource::File { strategy, .. } => {
                         let queries = state
@@ -925,8 +957,12 @@ impl ConfigSearchGenerator {
                             .text_queries
                             .as_ref()
                             .expect("a dataset source is read at startup");
-                        let idx = state.text_cursor.fetch_add(1, Ordering::Relaxed);
-                        queries[idx % queries.len()].clone()
+                        let idx = state.text_cursor.fetch_add(1, Ordering::Relaxed) % queries.len();
+                        relevance = state.text_relevant_ids[idx].clone().map(|ids| Relevance {
+                            query_idx: idx,
+                            ids,
+                        });
+                        queries[idx].clone()
                     }
                 };
                 GeneratedQuery {
@@ -943,6 +979,7 @@ impl ConfigSearchGenerator {
                     expected_ids: None,
                     prefetch: Vec::new(),
                     fusion: None,
+                    relevance,
                 }
             }
         }
@@ -978,6 +1015,15 @@ impl ConfigSearchGenerator {
             filter: query_dataset.filters[idx].clone(),
             prefetch,
             text: query_dataset.texts.as_ref().map(|texts| texts[idx].clone()),
+            relevance: query_dataset
+                .relevant_ids
+                .get(idx)
+                .cloned()
+                .flatten()
+                .map(|ids| Relevance {
+                    query_idx: idx,
+                    ids,
+                }),
         }
     }
 
@@ -1453,6 +1499,46 @@ mod tests {
             assert_eq!(q.text.unwrap().query, *expected);
             assert_eq!(q.expected_ids, None);
         }
+    }
+
+    const QREL_ROWS: &str = "{\"query\": [1.0, 0.0, 0.0, 0.0], \"closest_ids\": [0], \"text\": \"alpha beta\", \"relevant_ids\": [1]}\n\
+                             {\"query\": [0.0, 1.0, 0.0, 0.0], \"closest_ids\": [1], \"text\": \"gamma\", \"relevant_ids\": [0, 1]}\n";
+
+    /// Fused, dense and text queries all carry their row's index and qrels.
+    #[test]
+    fn dataset_queries_carry_their_relevant_ids() {
+        let datasets_dir = text_dataset(QREL_ROWS);
+        let dense = format!(
+            "collection:\n  name: x\nrequests:\n  - kind: dense\n    using: dense\n    source: {TEXT_SET}\n"
+        );
+        let mut rng = rand::rng();
+        for yaml in [fused_on_text_set(), dense, text_request_on(TEXT_SET)] {
+            let generator = build_on(&yaml, datasets_dir.path()).unwrap();
+            for (req_id, (idx, ids)) in [(0, vec![1]), (1, vec![0, 1]), (0, vec![1])]
+                .into_iter()
+                .enumerate()
+            {
+                let q = generator.make_query_for(0, req_id, &mut rng);
+                assert_eq!(
+                    q.relevance,
+                    Some(Relevance {
+                        query_idx: idx,
+                        ids
+                    }),
+                    "{yaml}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dataset_without_relevant_ids_gives_no_relevance() {
+        let datasets_dir = text_dataset(TEXT_ROWS);
+        let generator = build_on(&fused_on_text_set(), datasets_dir.path()).unwrap();
+        assert_eq!(
+            generator.make_query_for(0, 0, &mut rand::rng()).relevance,
+            None
+        );
     }
 
     #[test]

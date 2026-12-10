@@ -14,6 +14,8 @@ pub struct QueryEntry<V> {
     pub conditions: Option<serde_json::Value>,
     /// The query in words, for a text stage; only `tests.jsonl` carries it.
     pub text: Option<String>,
+    /// Point ids judged relevant (qrels), for nDCG; only `tests.jsonl` carries them.
+    pub relevant_ids: Option<Vec<u64>>,
 }
 
 /// A sparse query vector as `(index, value)` pairs — the `V` of a sparse

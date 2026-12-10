@@ -12,7 +12,9 @@ use qdrant_client::qdrant::{
     SearchParams, SearchParamsBuilder, TextQueryBuilder, VectorInput,
 };
 
-use super::{SearchStats, compare_batch_search_results, recall_against_ground_truth};
+use super::{
+    SearchStats, compare_batch_search_results, ndcg_by_query, recall_against_ground_truth,
+};
 use crate::args::Args;
 use crate::client::retry_with_clients;
 use crate::config::search::{FusionKind, SearchConfig, SearchRequestConfig};
@@ -290,6 +292,7 @@ impl ConfigSearchProcessor {
         // of the exact-search self-comparison.
         let expected_ids: Vec<Option<Vec<u64>>> =
             generated.iter().map(|g| g.expected_ids.clone()).collect();
+        let relevance: Vec<_> = generated.iter().map(|g| g.relevance.clone()).collect();
         let has_ground_truth = expected_ids.iter().any(Option::is_some);
 
         let query_points: Vec<_> = generated
@@ -381,6 +384,8 @@ impl ConfigSearchProcessor {
             stats_guard.qps.push(qps_timing);
             stats_guard.rps.push(rps_timing);
             stats_guard.full_timings.push(full_timing);
+            let ndcgs = ndcg_by_query(&res_batch.result, &relevance, self.args.search_limit);
+            stats_guard.record_ndcg(template_idx, ndcgs);
         }
 
         if let Some(delay_millis) = self.args.delay {
@@ -481,6 +486,10 @@ impl Processor for ConfigSearchProcessor {
 
     fn precisions(&self) -> Vec<f32> {
         self.stats.lock().unwrap().precisions.clone()
+    }
+
+    fn ndcgs(&self) -> Vec<f32> {
+        self.stats.lock().unwrap().ndcgs()
     }
 
     fn get_batch_size(&self) -> usize {

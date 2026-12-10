@@ -488,6 +488,13 @@ it opens the query set. A `filters:` block on the same request is ignored when
 the dataset supplies a filter; sets without conditions (`{}`, as in the
 `-no-filters` datasets) are unaffected.
 
+**Relevance judgments.** A `tar` row may also carry `relevant_ids`, the point
+ids judged relevant to the query (qrels). bfb then scores nDCG@k (binary
+relevance, k = `--search-limit`) for every request reading that row, fused and
+text requests included, and reports it under `--- nDCG ---`. A row the query
+cursor revisits counts once. The summary pools every request of the config, so
+give each arm its own run to score it alone.
+
 Accuracy only lines up when the corpus was uploaded with the default integer id
 scheme (point id == dataset row index), which is what `bfb upload` does for
 `id: integer` collections. The payload fields the conditions filter on must be
@@ -678,7 +685,8 @@ bfb -n 1M --search --json results.json
       "rps": [989.1], "qps": [989.1],
       "server_time":  { "min": 0.000095, "avg": 0.000196, "p50": 0.00017, "p95": 0.00023, "max": 0.0124 },
       "request_time": { "min": 0.001019, "avg": 0.001885, "p50": 0.00118, "p95": 0.00137, "max": 0.0379 },
-      "precision": { "avg": 0.98, "p50": 1.0 }
+      "precision": { "avg": 0.98, "p50": 1.0 },
+      "ndcg": { "avg": 0.41, "p50": 0.39 }
     }
   }
 }
@@ -686,7 +694,8 @@ bfb -n 1M --search --json results.json
 
 Phases that did not run are omitted: `bfb search --example …` yields only
 `results.search`, and `precision` appears only when accuracy was measured
-(`--search-quality`, or a dataset query source with ground truth). Timings are
+(`--search-quality`, or a dataset query source with ground truth); `ndcg` only
+when the query set carries `relevant_ids`. Timings are
 in seconds. The per-request `--jsonl-*` time series are unchanged.
 
 **Backward compatibility.** The three arrays `--json` used to emit at the top
