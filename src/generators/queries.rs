@@ -105,7 +105,7 @@ pub struct GeneratedQuery {
     /// Set when the prefetches are fused rather than rescored; the query then
     /// carries no vector of its own.
     pub fusion: Option<FusionSpec>,
-    /// The dataset row's qrels, for nDCG; set for every query drawn from a set that has them.
+    /// The dataset row's relevant ids, for nDCG; set for dense, fused and dataset-text queries.
     pub relevance: Option<Relevance>,
 }
 

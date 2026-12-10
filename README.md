@@ -492,7 +492,8 @@ the dataset supplies a filter; sets without conditions (`{}`, as in the
 ids judged relevant to the query (qrels). bfb then scores nDCG@k (binary
 relevance, k = `--search-limit`) for every request reading that row, fused and
 text requests included, and reports it under `--- nDCG ---`. A row the query
-cursor revisits counts once.
+cursor revisits counts once. The summary pools every request of the config, so
+give each arm its own run to score it alone.
 
 Accuracy only lines up when the corpus was uploaded with the default integer id
 scheme (point id == dataset row index), which is what `bfb upload` does for

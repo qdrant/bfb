@@ -384,11 +384,8 @@ impl ConfigSearchProcessor {
             stats_guard.qps.push(qps_timing);
             stats_guard.rps.push(rps_timing);
             stats_guard.full_timings.push(full_timing);
-        }
-
-        let ndcgs = ndcg_by_query(&res_batch.result, &relevance, self.args.search_limit);
-        if !ndcgs.is_empty() {
-            self.stats.lock().unwrap().record_ndcg(template_idx, ndcgs);
+            let ndcgs = ndcg_by_query(&res_batch.result, &relevance, self.args.search_limit);
+            stats_guard.record_ndcg(template_idx, ndcgs);
         }
 
         if let Some(delay_millis) = self.args.delay {
