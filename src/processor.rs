@@ -32,6 +32,11 @@ pub trait Processor {
         vec![]
     }
 
+    /// nDCG@k samples, one per query-set row with relevant ids.
+    fn ndcgs(&self) -> Vec<f32> {
+        vec![]
+    }
+
     fn get_batch_size(&self) -> usize;
 
     /// Number of requests needed for `total_items`. Processors with variable

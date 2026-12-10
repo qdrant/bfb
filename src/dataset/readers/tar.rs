@@ -112,6 +112,7 @@ impl TarReader {
                 ground_truth: row.closest_ids,
                 conditions: row.conditions,
                 text: row.text,
+                relevant_ids: row.relevant_ids,
             })
             .collect())
     }
@@ -146,6 +147,9 @@ struct QueryRow {
     /// The query in words, for hybrid requests whose text stage reads the query set.
     #[serde(default)]
     text: Option<String>,
+    /// Point ids judged relevant to the query, for nDCG.
+    #[serde(default)]
+    relevant_ids: Option<Vec<u64>>,
 }
 
 fn parse_f32_array(value: &Value) -> Option<Vec<f32>> {
@@ -218,6 +222,25 @@ mod tests {
             .unwrap();
         assert_eq!(entries[0].text.as_deref(), Some("alpha beta"));
         assert_eq!(entries[1].text, None);
+    }
+
+    #[test]
+    fn reads_relevant_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        write_dataset(dir.path());
+        std::fs::write(
+            dir.path().join("tests.jsonl"),
+            "{\"query\": [1.0, 2.0, 3.0], \"closest_ids\": [0], \"relevant_ids\": [1, 0]}\n\
+             {\"query\": [4.0, 5.0, 6.0], \"closest_ids\": [1]}\n",
+        )
+        .unwrap();
+
+        let entries = TarReader::open(dir.path())
+            .unwrap()
+            .read_query_set()
+            .unwrap();
+        assert_eq!(entries[0].relevant_ids, Some(vec![1, 0]));
+        assert_eq!(entries[1].relevant_ids, None);
     }
 
     #[test]
