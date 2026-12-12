@@ -75,6 +75,18 @@ pub struct FusionSpec {
     pub weights: Option<Vec<f32>>,
 }
 
+/// How a dense query re-ranks its own nearest neighbours.
+#[derive(Debug, Clone)]
+pub enum Rerank {
+    /// Maximal marginal relevance over them.
+    Mmr(qdrant_client::qdrant::Mmr),
+    /// A formula over the nearest `candidates`, sent as their one prefetch.
+    Formula {
+        formula: Box<qdrant_client::qdrant::Formula>,
+        candidates: u64,
+    },
+}
+
 /// A BM25 query over a payload field's text index.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeneratedText {
@@ -107,6 +119,8 @@ pub struct GeneratedQuery {
     pub fusion: Option<FusionSpec>,
     /// The dataset row's relevant ids, for nDCG; set for dense, fused and dataset-text queries.
     pub relevance: Option<Relevance>,
+    /// Set when a dense query re-ranks its nearest neighbours (MMR or a formula).
+    pub rerank: Option<Rerank>,
 }
 
 /// Point ids judged relevant to one query of a dataset's query set.
@@ -813,6 +827,8 @@ impl ConfigSearchGenerator {
                 fusion,
                 rrf_k,
                 weights,
+                mmr,
+                formula,
             } => {
                 let DatasetQuery {
                     vector,
@@ -890,8 +906,13 @@ impl ConfigSearchGenerator {
                     text: None,
                     filter: dataset_filter.or_else(|| state.filters.build(rng)),
                     idf_corpus: None,
-                    // Ground truth describes the dense search alone, not a fused ranking.
-                    expected_ids: if fusion.is_some() { None } else { expected_ids },
+                    // Ground truth describes the dense search alone, not a fused
+                    // or re-ranked one.
+                    expected_ids: if fusion.is_some() || mmr.is_some() || formula.is_some() {
+                        None
+                    } else {
+                        expected_ids
+                    },
                     prefetch,
                     fusion: fusion.map(|kind| FusionSpec {
                         kind,
@@ -899,6 +920,14 @@ impl ConfigSearchGenerator {
                         weights: weights.clone(),
                     }),
                     relevance,
+                    rerank: match (mmr, formula) {
+                        (Some(m), _) => Some(Rerank::Mmr(m.to_mmr())),
+                        (_, Some(f)) => Some(Rerank::Formula {
+                            formula: Box::new(f.to_formula()),
+                            candidates: f.candidates,
+                        }),
+                        _ => None,
+                    },
                 }
             }
             SearchRequestConfig::Sparse {
@@ -927,6 +956,7 @@ impl ConfigSearchGenerator {
                     expected_ids,
                     prefetch: Vec::new(),
                     relevance: None,
+                    rerank: None,
                 }
             }
             SearchRequestConfig::Text {
@@ -980,6 +1010,7 @@ impl ConfigSearchGenerator {
                     prefetch: Vec::new(),
                     fusion: None,
                     relevance,
+                    rerank: None,
                 }
             }
         }

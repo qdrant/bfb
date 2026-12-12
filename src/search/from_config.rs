@@ -19,7 +19,9 @@ use crate::args::Args;
 use crate::client::retry_with_clients;
 use crate::config::search::{FusionKind, SearchConfig, SearchRequestConfig};
 use crate::generators::ConfigSearchGenerator;
-use crate::generators::queries::{FusionSpec, GeneratedPrefetch, GeneratedText, PrefetchQuery};
+use crate::generators::queries::{
+    FusionSpec, GeneratedPrefetch, GeneratedText, PrefetchQuery, Rerank,
+};
 use crate::processor::{Processor, Timing};
 
 /// What a request ranks by, unless it fuses its prefetches.
@@ -152,6 +154,7 @@ impl ConfigSearchProcessor {
         search_params
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_request_builder(
         &self,
         query_filter: Option<qdrant_client::qdrant::Filter>,
@@ -159,6 +162,7 @@ impl ConfigSearchProcessor {
         main: Option<MainQuery>,
         prefetch: Vec<GeneratedPrefetch>,
         fusion: Option<FusionSpec>,
+        rerank: Option<Rerank>,
         mut search_params: SearchParamsBuilder,
     ) -> QueryPointsBuilder {
         // Sparse IDF statistics are computed over this sub-corpus instead of the
@@ -167,6 +171,8 @@ impl ConfigSearchProcessor {
             search_params = search_params.idf(IdfParamsBuilder::default().corpus(corpus));
         }
 
+        // A formula's prefetch searches with the run's params too.
+        let stage_params = search_params.clone();
         let mut request_builder = QueryPointsBuilder::new(self.args.collection_name.clone())
             .with_payload(self.args.search_with_payload)
             .with_vectors(self.args.search_with_vectors)
@@ -242,10 +248,35 @@ impl ConfigSearchProcessor {
                         .query(text_query(text))
                 }
                 MainQuery::Vector(vector, name) => {
-                    if let Some(name) = name.filter(|n| !n.is_empty()) {
-                        request_builder = request_builder.using(name);
+                    let name = name.filter(|n| !n.is_empty());
+                    match rerank {
+                        // The formula rescores the vector's nearest `candidates`, found
+                        // by the one prefetch, which is where the vector's name goes.
+                        Some(Rerank::Formula {
+                            formula,
+                            candidates,
+                        }) => {
+                            let mut stage = PrefetchQueryBuilder::default()
+                                .query(Query::new_nearest(vector))
+                                .params(stage_params)
+                                .limit(candidates);
+                            if let Some(name) = name {
+                                stage = stage.using(name);
+                            }
+                            request_builder
+                                .prefetch(vec![stage.build()])
+                                .query(Query::new_formula(*formula))
+                        }
+                        rerank => {
+                            if let Some(name) = name {
+                                request_builder = request_builder.using(name);
+                            }
+                            request_builder.query(match rerank {
+                                Some(Rerank::Mmr(mmr)) => Query::new_nearest_with_mmr(vector, mmr),
+                                _ => Query::new_nearest(vector),
+                            })
+                        }
                     }
-                    request_builder.query(Query::new_nearest(vector))
                 }
             },
         };
@@ -324,6 +355,7 @@ impl ConfigSearchProcessor {
                     main,
                     generated.prefetch,
                     generated.fusion,
+                    generated.rerank,
                     search_params.clone(),
                 )
                 .build()
@@ -574,6 +606,7 @@ mod tests {
                 q.text.map(MainQuery::Text),
                 q.prefetch,
                 q.fusion,
+                q.rerank,
                 SearchParamsBuilder::default(),
             )
             .build();
@@ -623,6 +656,7 @@ mod tests {
                 None,
                 q.prefetch,
                 q.fusion,
+                None,
                 SearchParamsBuilder::default().hnsw_ef(64),
             )
             .build();
@@ -649,6 +683,85 @@ mod tests {
         assert!(matches!(sparse.variant, Some(InputVariant::Sparse(s)) if !s.values.is_empty()));
     }
 
+    fn rerank_request(yaml: &str) -> qdrant_client::qdrant::QueryPoints {
+        let p = ConfigSearchProcessor::new(
+            Args::parse_from(vec![
+                "bfb",
+                "--search-hnsw-ef",
+                "64",
+                "--search-limit",
+                "10",
+            ]),
+            &parse(yaml, "test").unwrap(),
+            Arc::new(AtomicBool::new(false)),
+            vec![],
+        )
+        .unwrap();
+        let q = p.generator.make_query(0, &mut rand::rng());
+        assert!(
+            q.expected_ids.is_none(),
+            "a re-ranked query has no nearest-neighbour truth"
+        );
+        let main = q
+            .dense
+            .map(|(query, name)| MainQuery::Vector(query.into_vector_input(), name));
+        p.create_request_builder(
+            None,
+            None,
+            main,
+            q.prefetch,
+            q.fusion,
+            q.rerank,
+            SearchParamsBuilder::default().hnsw_ef(64),
+        )
+        .build()
+    }
+
+    /// `mmr` sends the request's own vector as a nearest-with-MMR query.
+    #[test]
+    fn builds_an_mmr_request() {
+        let request = rerank_request(
+            "collection:\n  name: x\nrequests:\n  - kind: dense\n    using: dense\n    size: 8\n    mmr: { diversity: 0.5, candidates_limit: 100 }\n",
+        );
+        assert_eq!(request.using.as_deref(), Some("dense"));
+        assert!(request.prefetch.is_empty());
+        let Some(QueryVariant::NearestWithMmr(n)) = request.query.and_then(|q| q.variant) else {
+            panic!("expected a nearest-with-mmr query");
+        };
+        let mmr = n.mmr.unwrap();
+        assert_eq!(
+            (mmr.diversity, mmr.candidates_limit),
+            (Some(0.5), Some(100))
+        );
+        assert!(
+            matches!(n.nearest.and_then(|v| v.variant), Some(InputVariant::Dense(d)) if d.data.len() == 8)
+        );
+    }
+
+    /// `formula` finds the vector's nearest `candidates` in one prefetch, which
+    /// carries the vector's name, and rescores them by the expression.
+    #[test]
+    fn builds_a_formula_request() {
+        let request = rerank_request(
+            "collection:\n  name: x\nrequests:\n  - kind: dense\n    using: dense\n    size: 8\n    formula:\n      expression: { sum: [ \"$score\", { mult: [ 0.1, price ] } ] }\n      defaults: { price: 0 }\n      candidates: 100\n",
+        );
+        assert!(request.using.is_none());
+        assert_eq!(request.prefetch.len(), 1);
+        let stage = &request.prefetch[0];
+        assert_eq!(stage.using.as_deref(), Some("dense"));
+        assert_eq!(stage.limit, Some(100));
+        assert_eq!(stage.params.as_ref().and_then(|p| p.hnsw_ef), Some(64));
+        assert!(matches!(
+            stage.query.clone().and_then(|q| q.variant),
+            Some(QueryVariant::Nearest(_))
+        ));
+        let Some(QueryVariant::Formula(f)) = request.query.and_then(|q| q.variant) else {
+            panic!("expected a formula query");
+        };
+        assert!(f.defaults.contains_key("price"));
+        assert_eq!(request.limit, Some(10));
+    }
+
     /// A text stage sends BM25 over its payload field, next to a dense stage, for fusion.
     #[test]
     fn builds_a_dense_and_text_fusion_request() {
@@ -668,6 +781,7 @@ mod tests {
                 None,
                 q.prefetch,
                 q.fusion,
+                q.rerank,
                 SearchParamsBuilder::default(),
             )
             .build();
@@ -706,6 +820,7 @@ mod tests {
                 None,
                 q.prefetch,
                 q.fusion,
+                q.rerank,
                 SearchParamsBuilder::default(),
             )
             .build();
@@ -793,6 +908,7 @@ mod tests {
                 q.prefetch,
                 q.fusion,
                 // As search() builds it from --search-hnsw-ef.
+                None,
                 SearchParamsBuilder::default().hnsw_ef(64),
             )
             .build();
@@ -827,6 +943,7 @@ mod tests {
                 Some(MainQuery::Vector(query.into_vector_input(), using)),
                 q.prefetch,
                 q.fusion,
+                None,
                 SearchParamsBuilder::default().exact(true).hnsw_ef(64),
             )
             .build();
