@@ -14,6 +14,7 @@ mod client;
 mod collection;
 mod config;
 mod dataset;
+mod delete;
 mod fbin_reader;
 mod generators;
 mod processor;
@@ -156,6 +157,10 @@ async fn run_benchmark(args: Args, stopped: Arc<AtomicBool>) -> Result<()> {
 
     if !args.skip_upload && !args.skip_setup {
         results.results.upload = Some(upload::upload_data(&args, stopped.clone()).await?);
+    }
+
+    if let Some(count) = args.delete {
+        results.results.delete = Some(delete::delete_points(&args, count, stopped.clone()).await?);
     }
 
     if !args.skip_wait_index && !args.skip_setup {

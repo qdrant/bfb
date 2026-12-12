@@ -179,6 +179,13 @@ pub struct Args {
     #[clap(long, default_value_t = false)]
     pub scroll: bool,
 
+    /// Delete N points, ids `--offset` to `--offset + N`, in batches of
+    /// `--batch-size`, after the upload and before the index wait. With
+    /// `--skip-create --skip-upload` it deletes from an existing collection,
+    /// and the wait that follows times the server's return to green.
+    #[clap(long, value_name = "N", value_parser = parse_number)]
+    pub delete: Option<usize>,
+
     /// Search limit
     #[clap(long, default_value_t = 10, value_parser = parse_number, global = true)]
     pub search_limit: usize,
