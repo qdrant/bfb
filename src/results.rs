@@ -72,6 +72,8 @@ pub struct PhaseResults {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upload: Option<UploadPhase>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub delete: Option<DeletePhase>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub index: Option<IndexPhase>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub search: Option<QueryPhase>,
@@ -86,6 +88,30 @@ pub struct UploadPhase {
     /// Points actually sent (may be < requested if the run was interrupted).
     pub num_points: usize,
     pub points_per_sec: f64,
+}
+
+/// `--delete N`: wall time and throughput of the deletes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DeletePhase {
+    pub duration_secs: f64,
+    /// Points whose delete request was acknowledged.
+    pub num_points: usize,
+    pub points_per_sec: f64,
+}
+
+impl DeletePhase {
+    pub fn new(duration_secs: f64, num_points: usize) -> Self {
+        let UploadPhase {
+            duration_secs,
+            num_points,
+            points_per_sec,
+        } = UploadPhase::new(duration_secs, num_points);
+        DeletePhase {
+            duration_secs,
+            num_points,
+            points_per_sec,
+        }
+    }
 }
 
 /// M2: time spent waiting for the collection to report a green index.
@@ -348,6 +374,7 @@ mod tests {
     fn document_roundtrips() {
         let mut doc = doc(PhaseResults {
             upload: Some(UploadPhase::new(1.0, 100)),
+            delete: Some(DeletePhase::new(0.5, 30)),
             index: Some(IndexPhase { wait_secs: 0.5 }),
             search: Some(phase(1.0)),
             scroll: None,
