@@ -9,6 +9,7 @@
 pub mod collection;
 pub mod examples;
 pub mod payload;
+pub mod rerank;
 pub mod schema;
 pub mod scroll;
 pub mod search;

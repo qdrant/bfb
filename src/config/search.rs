@@ -7,6 +7,7 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::config::rerank::{FormulaConfig, MmrConfig};
 use crate::config::{
     DatatypeKind, DistributionKind, FileStrategy, PayloadSource, PayloadType, SparseKind,
     SparseSource, VectorSource, default_collection_name, string_or_struct,
@@ -66,6 +67,12 @@ pub enum SearchRequestConfig {
         /// Per-prefetch weights, in the order the prefetches are listed. Needs `fusion: rrf`.
         #[serde(default)]
         weights: Option<Vec<f32>>,
+        /// Search this request's vector with maximal marginal relevance.
+        #[serde(default)]
+        mmr: Option<MmrConfig>,
+        /// Rescore this request's nearest `candidates` by a formula.
+        #[serde(default)]
+        formula: Option<FormulaConfig>,
     },
     Sparse {
         using: String,
@@ -326,9 +333,28 @@ impl SearchRequestConfig {
             fusion,
             rrf_k,
             weights,
+            mmr,
+            formula,
             ..
         } = self
         {
+            // Both re-rank the request's own nearest neighbours, so neither
+            // combines with stages of its own or with the other.
+            if let Some(mmr) = mmr {
+                mmr.validate(&format!("requests[{index}]"))?;
+            }
+            if let Some(formula) = formula {
+                formula.validate(&format!("requests[{index}]"))?;
+            }
+            if (mmr.is_some() || formula.is_some()) && (!prefetch.is_empty() || fusion.is_some()) {
+                bail!(
+                    "requests[{index}]: `mmr` and `formula` re-rank this request's own \
+                     nearest neighbours, so they take no `prefetch` or `fusion`"
+                );
+            }
+            if mmr.is_some() && formula.is_some() {
+                bail!("requests[{index}]: `mmr` and `formula` are two rankings; pick one");
+            }
             if let Some(multivector) = multivector {
                 if multivector.count == 0 {
                     bail!("requests[{index}]: `multivector.count` must be > 0");
@@ -845,6 +871,30 @@ requests:
             }
             other => panic!("unexpected request {other:?}"),
         }
+    }
+
+    #[test]
+    fn rejects_rerank_with_stages_or_both() {
+        let base = "collection:\n  name: x\nrequests:\n  - kind: dense\n    size: 8\n";
+        for (extra, says) in [
+            ("    mmr: { diversity: 2 }\n", "[0, 1]"),
+            (
+                "    formula: { expression: 1, candidates: 0 }\n",
+                "candidates",
+            ),
+            (
+                "    mmr: {}\n    formula: { expression: 1, candidates: 5 }\n",
+                "pick one",
+            ),
+            (
+                "    mmr: {}\n    prefetch: { using: dense, size: 8, limit: 10 }\n",
+                "no `prefetch` or `fusion`",
+            ),
+        ] {
+            let err = parse(&format!("{base}{extra}"), "test").unwrap_err();
+            assert!(format!("{err:#}").contains(says), "{extra}: {err:#}");
+        }
+        parse(&format!("{base}    mmr: {{ diversity: 0.2 }}\n"), "test").unwrap();
     }
 
     #[test]

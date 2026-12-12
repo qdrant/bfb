@@ -287,7 +287,7 @@ batch. Supported kinds:
 
 | `kind` | Fields | Notes |
 |--------|--------|-------|
-| `dense` | `size`, optional `using`, `source`, `filters`, `multivector`, `prefetch`, `fusion` | Query a dense vector; `source: { type: dataset }` measures recall (see below) |
+| `dense` | `size`, optional `using`, `source`, `filters`, `multivector`, `prefetch`, `fusion`, `mmr`, `formula` | Query a dense vector; `source: { type: dataset }` measures recall (see below) |
 | `sparse` | `using`, `source`, `filters` | Query a named sparse vector; `source: { type: dataset }` measures recall (see below) |
 
 Filter entries reuse the same payload `type` / `source` vocabulary as the
@@ -384,6 +384,40 @@ requests:
 
 A `kind: text` request reads the same texts in order with
 `source: { type: dataset, name: …, format: tar, path: … }`.
+
+#### Re-ranking: MMR and score formulas
+
+`mmr` searches the request's own vector with maximal marginal relevance, and
+`formula` rescores the request's nearest `candidates` by an expression (sent as
+one prefetch of the request's vector, then a formula query over it):
+
+```yaml
+requests:
+  - kind: dense
+    size: 128
+    mmr: { diversity: 0.5, candidates_limit: 100 }   # both optional
+  - kind: dense
+    size: 128
+    formula:
+      candidates: 100
+      defaults: { price: 0 }
+      expression:
+        sum:
+          - "$score"
+          - mult: [0.1, price]
+          - exp_decay: { x: age, target: 0, scale: 30 }
+          - condition: { key: color, match: red }
+```
+
+In an expression a number is a constant, a string a variable (`$score`,
+`$score[1]` or a payload key), and a single-key mapping an operation: `sum`,
+`mult`, `max`, `min` (lists); `neg`, `abs`, `sqrt`, `exp`, `ln`, `log10`;
+`div: { left, right, by_zero_default }`; `pow: { base, exponent }`;
+`exp_decay`, `gauss_decay`, `lin_decay: { x, target, scale, midpoint }`; and
+`condition: { key, match }` (1 when a keyword, integer or boolean matches,
+else 0). Either works with any query source, takes no `prefetch` or `fusion`,
+and excludes the other. A re-ranked query has no nearest-neighbour ground
+truth, so a dataset source reports no recall for it.
 
 #### BM25 over a text index
 
