@@ -8,8 +8,8 @@ use qdrant_client::Qdrant;
 use qdrant_client::qdrant::shard_key::Key;
 use qdrant_client::qdrant::{
     AcornSearchParamsBuilder, Fusion, IdfParamsBuilder, PrefetchQueryBuilder,
-    QuantizationSearchParamsBuilder, Query, QueryBatchPointsBuilder, QueryPointsBuilder, Rrf,
-    SearchParams, SearchParamsBuilder, TextQueryBuilder, VectorInput,
+    QuantizationSearchParamsBuilder, Query, QueryBatchPointsBuilder, QueryPointGroups, QueryPoints,
+    QueryPointsBuilder, Rrf, SearchParams, SearchParamsBuilder, TextQueryBuilder, VectorInput,
 };
 
 use super::{
@@ -17,7 +17,7 @@ use super::{
 };
 use crate::args::Args;
 use crate::client::retry_with_clients;
-use crate::config::search::{FusionKind, SearchConfig, SearchRequestConfig};
+use crate::config::search::{FusionKind, GroupByConfig, SearchConfig, SearchRequestConfig};
 use crate::generators::ConfigSearchGenerator;
 use crate::generators::queries::{
     FusionSpec, GeneratedPrefetch, GeneratedText, PrefetchQuery, Rerank,
@@ -41,6 +41,8 @@ pub struct ConfigSearchProcessor {
     start_time: std::time::Instant,
     stats: Mutex<SearchStats>,
     generator: ConfigSearchGenerator,
+    /// Each request template's grouping, by template index.
+    group_by: Vec<Option<GroupByConfig>>,
 }
 
 impl ConfigSearchProcessor {
@@ -89,6 +91,23 @@ impl ConfigSearchProcessor {
                 );
             }
         }
+        if config.requests.iter().any(|r| r.group_by().is_some()) {
+            // `QueryGroups` takes one query per call; there is no batch form to send.
+            if args.search_batch_size != 1 {
+                anyhow::bail!(
+                    "`group_by` sends one QueryGroups call per query; use --search-batch-size 1"
+                );
+            }
+            if args.search_quality {
+                anyhow::bail!(
+                    "--search-quality is not supported with `group_by`: groups have no \
+                     recall against an exact search"
+                );
+            }
+            if args.prefetch.is_some() {
+                anyhow::bail!("--prefetch cannot be combined with `group_by`");
+            }
+        }
         // ACORN is a filtered-search path: without filters Qdrant never takes it, so a run
         // with the flag on would report the ordinary path under ACORN's name.
         if args.acorn && config.requests.iter().all(|r| r.filters().is_empty()) {
@@ -122,6 +141,11 @@ impl ConfigSearchProcessor {
             start_time: std::time::Instant::now(),
             stats: Mutex::new(SearchStats::default()),
             generator: ConfigSearchGenerator::new(config)?,
+            group_by: config
+                .requests
+                .iter()
+                .map(|r| r.group_by().cloned())
+                .collect(),
         })
     }
 
@@ -362,6 +386,16 @@ impl ConfigSearchProcessor {
             })
             .collect();
 
+        if let Some(group_by) = &self.group_by[template_idx] {
+            let query = query_points
+                .into_iter()
+                .next()
+                .expect("--search-batch-size is 1 with `group_by`");
+            return self
+                .search_groups(query, group_by, start, args, progress_bar)
+                .await;
+        }
+
         // Exact-search quality comparison only makes sense without dataset
         // ground truth; otherwise we score directly against the known answers.
         let (query_points_for_quality, batch_query_points) =
@@ -483,6 +517,88 @@ impl ConfigSearchProcessor {
         }
 
         Ok(())
+    }
+}
+
+impl ConfigSearchProcessor {
+    /// One `QueryGroups` call for `query`, timed as a batch of one. Groups
+    /// have no recall to measure: only timings are recorded.
+    async fn search_groups(
+        &self,
+        query: QueryPoints,
+        group_by: &GroupByConfig,
+        start: std::time::Instant,
+        args: &Args,
+        progress_bar: &ProgressBar,
+    ) -> Result<(), anyhow::Error> {
+        let request = groups_request(
+            query,
+            group_by,
+            self.args.search_limit as u64,
+            self.args.timeout,
+        );
+        let res = retry_with_clients(&self.clients, args, |client| {
+            client.query_groups(request.clone())
+        })
+        .await?;
+
+        let delay_millis = self.start_time.elapsed().as_millis() as u32;
+        if res.time > self.args.timing_threshold {
+            progress_bar.println(format!("Slow search: {:?}", res.time));
+        }
+        let per_sec = progress_bar.per_sec() as f32;
+        {
+            let mut stats_guard = self.stats.lock().unwrap();
+            stats_guard.server_timings.push(Timing {
+                delay_millis,
+                value: res.time as f32,
+            });
+            stats_guard.qps.push(Timing {
+                delay_millis,
+                value: per_sec,
+            });
+            stats_guard.rps.push(Timing {
+                delay_millis,
+                value: per_sec,
+            });
+            stats_guard.full_timings.push(Timing {
+                delay_millis,
+                value: start.elapsed().as_secs_f32(),
+            });
+        }
+        if let Some(delay_millis) = self.args.delay {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_millis as u64)).await;
+        }
+        Ok(())
+    }
+}
+
+/// `query` as a `QueryPointGroups`: the same query, filter and parameters,
+/// `limit` groups of `group_by.group_size` points.
+fn groups_request(
+    query: QueryPoints,
+    group_by: &GroupByConfig,
+    limit: u64,
+    timeout: Option<usize>,
+) -> QueryPointGroups {
+    QueryPointGroups {
+        collection_name: query.collection_name,
+        prefetch: query.prefetch,
+        query: query.query,
+        using: query.using,
+        filter: query.filter,
+        params: query.params,
+        score_threshold: query.score_threshold,
+        with_payload: query.with_payload,
+        with_vectors: query.with_vectors,
+        lookup_from: query.lookup_from,
+        limit: Some(limit),
+        group_size: Some(group_by.group_size),
+        group_by: group_by.key.clone(),
+        read_consistency: query.read_consistency,
+        with_lookup: None,
+        timeout: timeout.map(|t| t as u64),
+        shard_key_selector: query.shard_key_selector,
     }
 }
 
@@ -855,6 +971,64 @@ mod tests {
             Err(err) => err.to_string(),
             Ok(_) => panic!("accepted {what}"),
         }
+    }
+
+    const GROUPS_YAML: &str = "collection:\n  name: x\nrequests:\n  - kind: dense\n    size: 8\n    group_by: { key: color, group_size: 3 }\n    filters:\n      - name: tag\n        type: keyword\n        source: { cardinality: 5 }\n";
+
+    fn groups_processor(extra: &[&str]) -> anyhow::Result<ConfigSearchProcessor> {
+        let mut argv = vec!["bfb", "--search-limit", "4"];
+        argv.extend_from_slice(extra);
+        ConfigSearchProcessor::new(
+            Args::parse_from(argv),
+            &parse(GROUPS_YAML, "test").unwrap(),
+            Arc::new(AtomicBool::new(false)),
+            vec![],
+        )
+    }
+
+    /// `group_by` sends the request's query, filter and parameters as a
+    /// `QueryPointGroups`: `--search-limit` groups of `group_size` points.
+    #[test]
+    fn builds_a_groups_request() {
+        let p = groups_processor(&["--search-batch-size", "1"]).unwrap();
+        let group_by = p.group_by[0].clone().expect("the template groups");
+        let q = p.generator.make_query(0, &mut rand::rng());
+        let main = q
+            .dense
+            .map(|(query, name)| MainQuery::Vector(query.into_vector_input(), name));
+        let query = p
+            .create_request_builder(
+                q.filter,
+                None,
+                main,
+                q.prefetch,
+                q.fusion,
+                q.rerank,
+                SearchParamsBuilder::default().hnsw_ef(64),
+            )
+            .build();
+        let groups = groups_request(query.clone(), &group_by, 4, Some(30));
+        assert_eq!(groups.group_by, "color");
+        assert_eq!((groups.limit, groups.group_size), (Some(4), Some(3)));
+        assert_eq!(groups.timeout, Some(30));
+        assert_eq!(groups.query, query.query);
+        assert!(groups.filter.is_some(), "the request's filter carries over");
+        assert_eq!(groups.params, query.params);
+    }
+
+    /// `QueryGroups` has no batch form, and groups no exact-search recall.
+    #[test]
+    fn rejects_group_by_with_a_batch_or_search_quality() {
+        let err = refusal(
+            groups_processor(&["--search-batch-size", "4"]),
+            "a grouped batch",
+        );
+        assert!(err.contains("--search-batch-size 1"), "{err}");
+        let err = refusal(
+            groups_processor(&["--search-batch-size", "1", "--search-quality"]),
+            "grouped search quality",
+        );
+        assert!(err.contains("--search-quality"), "{err}");
     }
 
     /// Qdrant only takes the ACORN path under a filter, so an unfiltered run with the flag
