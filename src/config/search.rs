@@ -73,6 +73,10 @@ pub enum SearchRequestConfig {
         /// Rescore this request's nearest `candidates` by a formula.
         #[serde(default)]
         formula: Option<FormulaConfig>,
+        /// Group the results by a payload key (`QueryGroups`): `--search-limit`
+        /// groups of up to `group_size` points each.
+        #[serde(default)]
+        group_by: Option<GroupByConfig>,
     },
     Sparse {
         using: String,
@@ -105,6 +109,21 @@ pub enum SearchRequestConfig {
         #[serde(default)]
         b: Option<f32>,
     },
+}
+
+/// `group_by: { key, group_size }`: Qdrant's `QueryGroups` over this request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GroupByConfig {
+    /// Payload key whose values name the groups (a string or integer field).
+    pub key: String,
+    /// Points per group. Server default: 10.
+    #[serde(default = "default_group_size")]
+    pub group_size: u64,
+}
+
+fn default_group_size() -> u64 {
+    10
 }
 
 /// Where a `kind: text` request's query strings come from.
@@ -308,6 +327,14 @@ impl SearchRequestConfig {
         }
     }
 
+    /// The request's grouping, when it groups its results.
+    pub fn group_by(&self) -> Option<&GroupByConfig> {
+        match self {
+            SearchRequestConfig::Dense { group_by, .. } => group_by.as_ref(),
+            SearchRequestConfig::Sparse { .. } | SearchRequestConfig::Text { .. } => None,
+        }
+    }
+
     pub fn filters(&self) -> &[FilterPayloadConfig] {
         match self {
             SearchRequestConfig::Dense { filters, .. }
@@ -335,9 +362,18 @@ impl SearchRequestConfig {
             weights,
             mmr,
             formula,
+            group_by,
             ..
         } = self
         {
+            if let Some(group_by) = group_by {
+                if group_by.key.is_empty() {
+                    bail!("requests[{index}]: `group_by.key` must not be empty");
+                }
+                if group_by.group_size == 0 {
+                    bail!("requests[{index}]: `group_by.group_size` must be > 0");
+                }
+            }
             // Both re-rank the request's own nearest neighbours, so neither
             // combines with stages of its own or with the other.
             if let Some(mmr) = mmr {
@@ -619,6 +655,30 @@ fn validate_random_text(at: &str, source: &TextQuerySource) -> Result<()> {
 mod tests {
     use super::*;
     use crate::config::DistributionKind;
+
+    #[test]
+    fn group_by_needs_a_key_and_a_size() {
+        let yaml = |group_by: &str| {
+            format!(
+                "collection:\n  name: x\nrequests:\n  - kind: dense\n    size: 8\n    group_by: {group_by}\n"
+            )
+        };
+        let cfg = parse(&yaml("{ key: color }"), "test").unwrap();
+        assert_eq!(
+            cfg.requests[0].group_by(),
+            Some(&GroupByConfig {
+                key: "color".into(),
+                group_size: 10
+            })
+        );
+        for (bad, what) in [
+            ("{ key: \"\" }", "group_by.key"),
+            ("{ key: c, group_size: 0 }", "group_by.group_size"),
+        ] {
+            let err = parse(&yaml(bad), "test").unwrap_err().to_string();
+            assert!(err.contains(what), "{bad}: {err}");
+        }
+    }
 
     #[test]
     fn parses_text_request() {

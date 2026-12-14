@@ -829,6 +829,7 @@ impl ConfigSearchGenerator {
                 weights,
                 mmr,
                 formula,
+                group_by: _,
             } => {
                 let DatasetQuery {
                     vector,

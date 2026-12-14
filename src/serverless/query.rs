@@ -221,6 +221,7 @@ fn infer_search_config(name: &str, config: &CollectionConfig) -> Result<SearchCo
             weights: None,
             mmr: None,
             formula: None,
+            group_by: None,
         });
     }
 
