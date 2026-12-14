@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex};
 use indicatif::ProgressBar;
 use qdrant_client::Qdrant;
 use qdrant_client::qdrant::shard_key::Key;
-use qdrant_client::qdrant::{PointId, Query, QueryPointsBuilder, Sample, ScrollPointsBuilder};
+use qdrant_client::qdrant::{
+    OrderBy, PointId, Query, QueryPointsBuilder, Sample, ScrollPointsBuilder,
+};
 
 use rand::{Rng, RngExt};
 
@@ -50,6 +52,8 @@ pub struct ScrollProcessor {
     stats: Mutex<ScrollStats>,
     filters: Filters,
     mode: ScrollMode,
+    /// `Scroll` only: order each page by a payload field (`ScrollConfig::order_by`).
+    order_by: Option<OrderBy>,
     /// `Sequential` only: a pool of walks in progress. A request checks one out for
     /// the duration of its scroll and returns it advanced, so a walk is never shared.
     /// The pool sizes itself: with N requests in flight there are at most N walks.
@@ -74,6 +78,7 @@ impl ScrollProcessor {
             clients,
             Filters::Flags { uuids, zipf },
             ScrollMode::default(),
+            None,
         )
     }
 
@@ -97,6 +102,7 @@ impl ScrollProcessor {
             clients,
             Filters::Config(generators),
             config.mode,
+            config.order_by.as_ref().map(OrderBy::from),
         )
     }
 
@@ -106,6 +112,7 @@ impl ScrollProcessor {
         clients: Vec<Qdrant>,
         filters: Filters,
         mode: ScrollMode,
+        order_by: Option<OrderBy>,
     ) -> Self {
         ScrollProcessor {
             args,
@@ -119,6 +126,7 @@ impl ScrollProcessor {
             stats: Mutex::new(ScrollStats::default()),
             filters,
             mode,
+            order_by,
             walks: Mutex::new(Vec::new()),
         }
     }
@@ -169,6 +177,10 @@ impl ScrollProcessor {
 
         if let Some(offset) = offset {
             request_builder = request_builder.offset(offset);
+        }
+
+        if let Some(order_by) = &self.order_by {
+            request_builder = request_builder.order_by(order_by.clone());
         }
 
         if let Some(read_consistency) = self.args.read_consistency {
